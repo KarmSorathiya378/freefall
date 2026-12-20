@@ -47,9 +47,9 @@ fn err(what: &'static str) -> impl Fn(windows::core::Error) -> String {
 }
 
 struct D3d {
-    device: ID3D11Device,
-    context: ID3D11DeviceContext,
     winrt: IDirect3DDevice,
+    context: ID3D11DeviceContext,
+    device: ID3D11Device,
 }
 
 impl D3d {
@@ -129,8 +129,9 @@ impl D3d {
 /// One open capture: an item (monitor or window), its frame pool and session,
 /// and the last frame (Windows only sends a frame when something changed).
 struct Stream {
-    pool: Direct3D11CaptureFramePool,
     session: GraphicsCaptureSession,
+    pool: Direct3D11CaptureFramePool,
+    _item: GraphicsCaptureItem,
     size: SizeInt32,
     last: Option<Bgra>,
 }
@@ -145,6 +146,7 @@ impl Stream {
         Ok(Stream {
             pool,
             session,
+            _item: item,
             size,
             last: None,
         })
@@ -175,12 +177,17 @@ impl Stream {
                     // the last frame, as for an unchanged screen.
                     let _ = f.Close();
                 } else {
-                    let surface = f.Surface().map_err(err("surface"))?;
-                    let access: IDirect3DDxgiInterfaceAccess = surface.cast().map_err(err("surface access"))?;
-                    // SAFETY: the surface wraps a D3D11 texture on our device.
-                    let texture: ID3D11Texture2D = unsafe { access.GetInterface() }.map_err(err("texture"))?;
-                    let img = d3d.read(&texture, content);
-                    let _ = f.Close();
+                    // Release the texture and its surface before returning the
+                    // frame buffer to Windows, including on readback failure.
+                    let img = (|| {
+                        let surface = f.Surface().map_err(err("surface"))?;
+                        let access: IDirect3DDxgiInterfaceAccess = surface.cast().map_err(err("surface access"))?;
+                        // SAFETY: the surface wraps a D3D11 texture on our device.
+                        let texture: ID3D11Texture2D = unsafe { access.GetInterface() }.map_err(err("texture"))?;
+                        d3d.read(&texture, content)
+                    })();
+                    f.Close().map_err(err("close frame"))?;
+                    drop(f);
                     if content.Width != self.size.Width || content.Height != self.size.Height {
                         // The window or monitor changed size: new buffers for the next frames.
                         self.pool
@@ -246,11 +253,12 @@ fn monitors() -> Vec<Monitor> {
 }
 
 pub struct WinCapture {
+    // Close the sessions and pools before releasing the shared D3D device.
+    // Rust drops fields in declaration order.
+    streams: HashMap<isize, Stream>,
     d3d: D3d,
     jpeg: Jpeg,
     monitors: Vec<Monitor>,
-    /// Open streams: monitors keyed by -(display id), windows by HWND.
-    streams: HashMap<isize, Stream>,
     /// Private mode: the bound app instance. None: full screen only.
     target: Option<TargetBinding>,
 }

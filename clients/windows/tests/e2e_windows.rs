@@ -324,6 +324,9 @@ fn full_screen_capture_sends_the_primary_display() {
     assert_eq!(&f.jpeg[..2], &[0xFF, 0xD8]);
     assert_eq!(f.owner, None);
     assert!(f.width as f64 <= bounds[2] && f.width <= 1920 && f.height > 0);
+    eprintln!("capture e2e: closing backends");
+    drop(b);
+    eprintln!("capture e2e: backends closed");
 }
 
 #[test]
