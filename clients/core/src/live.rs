@@ -253,13 +253,16 @@ mod tests {
         brain
             .send_text(encode(ev::LIVE_STATE, Some("s_1"), 0.0, 2, &refused))
             .unwrap();
+        let mut opened = false;
         let result = run_session(
             &mut client,
-            || -> Result<fn() -> Result<Option<Vec<u8>>, String>, String> {
-                panic!("the microphone opened without a ready provider");
+            || {
+                opened = true;
+                Ok(|| Ok(None))
             },
             |_| {},
         );
+        assert!(!opened, "the microphone opened without a ready provider");
         assert_eq!(result, Err("missing model key".into()));
     }
 }
