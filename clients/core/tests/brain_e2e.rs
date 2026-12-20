@@ -62,7 +62,13 @@ fn start_brain(token: Option<&str>, live: bool) -> Option<FakeBrain> {
         return None;
     };
     let root = repo();
-    let data = root.join(".scratch/fake-brain");
+    let data = if live {
+        // The scripted Live process keeps its test-only lock in this directory.
+        root.join(".scratch/fake-brain-live")
+            .join(std::process::id().to_string())
+    } else {
+        root.join(".scratch/fake-brain")
+    };
     std::fs::create_dir_all(&data).unwrap();
     let mut child = Command::new(python)
         .arg(root.join("clients/scripts/fake_brain.py"))
