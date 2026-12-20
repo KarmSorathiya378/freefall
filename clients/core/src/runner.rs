@@ -209,41 +209,8 @@ pub fn run_with_output(
     if a.text.is_some() && a.seconds == 0 {
         return Err(TASK_TIMEOUT.into());
     }
-    let mut cfg = ClientConfig::new(client_name);
-    // A brain this launch started proves its token before anything is sent
-    // (Session::start fails otherwise); any other brain is named unverified.
-    cfg.owner_token = hooks.owner_token.clone().or_else(|| owner::from_env(&a.brain));
-    let verified = cfg.owner_token.is_some();
-    cfg.mode = a.mode;
-    if let Some(name) = &a.private {
-        // Select once. Capture still checks the bound instance on every frame.
-        let display = if cfg.platform.as_deref() == Some("windows") {
-            match backends.capture.displays().as_slice() {
-                [] => return Err("no display".into()),
-                [only] => only.id,
-                displays => private_display(hooks.target, displays, &backends.capture.windows())
-                    .ok_or_else(|| format!("no visible window of {name:?} on any display"))?,
-            }
-        } else {
-            1
-        };
-        cfg.scope = CaptureScope::Private {
-            display,
-            binding: hooks.target,
-            name: name.clone(),
-        };
-    }
-    let t = WsTransport::connect(&a.brain, Duration::from_secs(5))?;
-    let mut c = Client::new(cfg, t, backends);
-    c.set_user_monitor(hooks.user_events);
-    let created = c.start(Duration::from_secs(5))?;
-    output(format!("session {} with {}", created.session, created.brain));
-    if verified {
-        output("brain verified: it is the brain this launch started".into());
-    } else {
-        output(format!("{NOT_VERIFIED} at {}", a.brain));
-    }
-    output(disclosure::line(&created, &disclosure::env_base_url));
+    let consent = hooks.consent.take();
+    let (mut c, created) = connect_session(client_name, a, backends, hooks, false, &mut output)?;
     // No request, no frame: a bare launch (the Linux menu entry, the Windows
     // Start menu check) only checks the connection and sends no frame. The
     // binaries give such a run the fake backends, so no screen backend (on
@@ -253,7 +220,7 @@ pub fn run_with_output(
         return Ok(());
     };
     // Real runs: the user accepts the recipients before the first frame.
-    if let Some(gate) = &mut hooks.consent {
+    if let Some(mut gate) = consent {
         // A brain on another machine receives the screen itself.
         let mut recipients = disclosure::recipients(&created, &disclosure::env_base_url);
         recipients.extend(disclosure::brain_recipient(&a.brain));
@@ -308,6 +275,54 @@ pub fn run_with_output(
         output(line);
     }
     outcome
+}
+
+/// Share the same OS scope, owner verification, and session setup for typed and live requests.
+pub(crate) fn connect_session(
+    client_name: &str,
+    a: &Args,
+    backends: Backends,
+    hooks: RunHooks,
+    live: bool,
+    mut output: impl FnMut(String),
+) -> Result<(Client<WsTransport>, crate::protocol::SessionCreated), String> {
+    let mut cfg = ClientConfig::new(client_name);
+    cfg.live = live;
+    // A brain this launch started proves its token before anything is sent
+    // (Session::start fails otherwise); any other brain is named unverified.
+    cfg.owner_token = hooks.owner_token.or_else(|| owner::from_env(&a.brain));
+    let verified = cfg.owner_token.is_some();
+    cfg.mode = a.mode;
+    if let Some(name) = &a.private {
+        // Select once. Capture still checks the bound instance on every frame.
+        let display = if cfg.platform.as_deref() == Some("windows") {
+            match backends.capture.displays().as_slice() {
+                [] => return Err("no display".into()),
+                [only] => only.id,
+                displays => private_display(hooks.target, displays, &backends.capture.windows())
+                    .ok_or_else(|| format!("no visible window of {name:?} on any display"))?,
+            }
+        } else {
+            1
+        };
+        cfg.scope = CaptureScope::Private {
+            display,
+            binding: hooks.target,
+            name: name.clone(),
+        };
+    }
+    let t = WsTransport::connect(&a.brain, Duration::from_secs(5))?;
+    let mut c = Client::new(cfg, t, backends);
+    c.set_user_monitor(hooks.user_events);
+    let created = c.start(Duration::from_secs(5))?;
+    output(format!("session {} with {}", created.session, created.brain));
+    if verified {
+        output("brain verified: it is the brain this launch started".into());
+    } else {
+        output(format!("{NOT_VERIFIED} at {}", a.brain));
+    }
+    output(disclosure::line(&created, &disclosure::env_base_url));
+    Ok((c, created))
 }
 
 /// Session log lines for the terminal, each with `prefix`. A run whose

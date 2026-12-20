@@ -26,6 +26,8 @@ pub struct ClientConfig {
     /// `client` in session.create, e.g. "freefall-windows/0.2".
     pub client_name: String,
     pub mode: Mode,
+    /// Ask the brain for Live disclosure fields during session negotiation.
+    pub live: bool,
     pub scope: CaptureScope,
     pub drive_consent: bool,
     pub confirm: ConfirmPolicy,
@@ -43,6 +45,7 @@ impl ClientConfig {
         ClientConfig {
             client_name: client_name.to_string(),
             mode: Mode::DryRun,
+            live: false,
             scope: CaptureScope::FullScreen { display: 1 },
             drive_consent: false,
             confirm: ConfirmPolicy::Deny,
@@ -127,6 +130,7 @@ pub struct Client<T: Transport> {
     ids: u64,
     pub session: Option<String>,
     seq: u32,
+    audio_seq: u32,
     frames: VecDeque<(u32, Mapping)>,
     guard: FrameGuard,
     tables: VecDeque<(String, Vec<AxElement>)>,
@@ -164,6 +168,7 @@ impl<T: Transport> Client<T> {
             ids: 0,
             session: None,
             seq: 0,
+            audio_seq: 0,
             frames: VecDeque::new(),
             guard,
             tables: VecDeque::new(),
@@ -218,6 +223,9 @@ impl<T: Transport> Client<T> {
         let mut capabilities = vec![CAPABILITIES[0].to_string()];
         if target_app.is_some() {
             capabilities.push(CAPABILITIES[1].to_string()); // element tables need a bound target
+        }
+        if self.cfg.live {
+            capabilities.push("live.config".into());
         }
         // The brain uses the first display until the frame metadata arrives.
         let mut displays = self.b.capture.displays();
@@ -289,6 +297,16 @@ impl<T: Transport> Client<T> {
 
     pub fn send_text(&mut self, text: &str) -> Result<(), String> {
         self.send(ev::INPUT_TEXT_APPEND, &json!({ "text": text }))
+    }
+
+    pub(crate) fn start_live(&mut self) -> Result<(), String> {
+        self.send(ev::LIVE_START, &json!({}))
+    }
+
+    pub(crate) fn send_audio(&mut self, pcm: &[u8]) -> Result<(), String> {
+        self.audio_seq = self.audio_seq.wrapping_add(1);
+        self.t
+            .send_binary(media::encode(MediaKind::AudioIn, self.now(), self.audio_seq, pcm))
     }
 
     /// Capture and send one frame if the scope allows it, then the target's
@@ -462,7 +480,10 @@ impl<T: Transport> Client<T> {
                     },
                 )?;
             }
-            BrainEvent::TaskUpdated(_) | BrainEvent::Other(_) => {}
+            BrainEvent::TaskUpdated(_)
+            | BrainEvent::LiveState(_)
+            | BrainEvent::LiveTranscript(_)
+            | BrainEvent::Other(_) => {}
         }
         Ok(())
     }

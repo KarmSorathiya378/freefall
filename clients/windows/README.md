@@ -11,6 +11,21 @@ the bundled brain once and keeps it warm until you close Freefall.
    appear in Activity as they arrive. Select **Stop** or press **Esc** twice
    to cancel. **Ctrl+Alt+Space** brings the window forward while it is open.
 
+### Live voice
+
+Choose **Live voice**, review the microphone and screen-sharing prompt, and
+speak when Activity says **Listening**. Freefall connects to a realtime model
+and streams microphone audio as you speak. The model can respond or act when
+it has enough context, without Enter or a separate prompt submission. Leave
+the target blank to preview, or choose a running app to act within its windows.
+**Stop**, **Esc** twice, or closing Freefall ends the session.
+
+Set `GEMINI_API_KEY` in the environment of Freefall for the default Gemini
+realtime model. Windows prefers Gemini Live Duplex and falls back to Gemini
+Live when needed. To choose a different backend, set `FREEFALL_LIVE_PROVIDER`
+before launching Freefall. How early the model acts depends on its voice turn
+detection and response time.
+
 The app uses the brain's configured model and environment variables. For an
 offline preview on an installed copy, close Freefall, open PowerShell and run:
 

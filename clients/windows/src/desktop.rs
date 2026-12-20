@@ -35,11 +35,13 @@ const RUN: usize = 101;
 const ACT: usize = 102;
 const STOP: usize = 103;
 const CLOSE: usize = 104;
+const LIVE: usize = 105;
 const ACTION: u32 = WM_APP + 1;
 const TIMER: usize = 1;
 
 struct Request {
     args: Args,
+    live: bool,
     cancelled: Arc<AtomicBool>,
 }
 
@@ -53,7 +55,12 @@ fn worker(requests: Receiver<Request>, updates: Sender<Update>) -> Result<(), St
     crate::win::init()?;
     let exe = std::env::current_exe().map_err(|e| format!("cannot locate Freefall: {e}"))?;
     let mut ready = brain::ensure(DEFAULT_BRAIN_URL, &exe, brain::START_WAIT).ok();
-    while let Ok(Request { mut args, cancelled }) = requests.recv() {
+    while let Ok(Request {
+        mut args,
+        live,
+        cancelled,
+    }) = requests.recv()
+    {
         if ready
             .as_mut()
             .and_then(|b| b.started.as_mut())
@@ -92,6 +99,7 @@ fn worker(requests: Receiver<Request>, updates: Sender<Update>) -> Result<(), St
                 &args,
                 owner_token.clone(),
                 gate,
+                live,
                 move || cancelled.load(Ordering::Acquire),
                 |line| {
                     let _ = updates.send(Update::Line(line));
@@ -121,6 +129,7 @@ struct Controls {
     run: HWND,
     act: HWND,
     stop: HWND,
+    live: HWND,
     output: HWND,
 }
 
@@ -202,7 +211,7 @@ impl Controls {
             SendMessageW(prompt, EM_LIMITTEXT, Some(WPARAM(4096)), None);
             child(
                 w!("STATIC"),
-                w!("Target app executable (required to act, e.g. notepad)"),
+                w!("Target app (e.g. notepad). Leave blank to preview."),
                 label,
                 0,
                 [18, 79, 510, 20],
@@ -211,7 +220,8 @@ impl Controls {
             SendMessageW(target, EM_LIMITTEXT, Some(WPARAM(260)), None);
             let run = child(w!("BUTTON"), w!("Preview"), button, RUN, [18, 143, 112, 32])?;
             let act = child(w!("BUTTON"), w!("Act in app"), button, ACT, [140, 143, 112, 32])?;
-            let stop = child(w!("BUTTON"), w!("Stop"), button, STOP, [262, 143, 94, 32])?;
+            let live = child(w!("BUTTON"), w!("Live voice"), button, LIVE, [262, 143, 112, 32])?;
+            let stop = child(w!("BUTTON"), w!("Stop"), button, STOP, [384, 143, 94, 32])?;
             child(w!("STATIC"), w!("Activity"), label, 0, [18, 191, 510, 20])?;
             let output = child(
                 w!("EDIT"),
@@ -235,6 +245,7 @@ impl Controls {
                 run,
                 act,
                 stop,
+                live,
                 output,
             })
         }
@@ -245,6 +256,7 @@ impl Controls {
         unsafe {
             let _ = EnableWindow(self.run, !busy);
             let _ = EnableWindow(self.act, !busy);
+            let _ = EnableWindow(self.live, !busy);
             let _ = EnableWindow(self.stop, busy);
         }
     }
@@ -271,13 +283,16 @@ impl Controls {
     }
 
     fn request(&self, action: usize) -> Result<Args, String> {
-        let mut args = vec!["--text".into(), read(self.prompt).trim().into()];
+        let mut args = Vec::new();
+        if action != LIVE {
+            args.extend(["--text".into(), read(self.prompt).trim().into()]);
+        }
         let target = read(self.target);
         let target = target.trim();
         if !target.is_empty() {
             args.extend(["--private".into(), target.into()]);
         }
-        if action == ACT {
+        if action == ACT || (action == LIVE && !target.is_empty()) {
             args.extend(["--mode".into(), "background".into()]);
         }
         parse_args(&args)
@@ -302,7 +317,7 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRES
     // IDs. The event loop handles them after the callback returns.
     unsafe {
         match msg {
-            WM_COMMAND if matches!(wp.0, RUN | ACT | STOP) => {
+            WM_COMMAND if matches!(wp.0, RUN | ACT | LIVE | STOP) => {
                 let _ = PostMessageW(Some(hwnd), ACTION, wp, LPARAM(0));
                 LRESULT(0)
             }
@@ -370,7 +385,7 @@ fn run() -> windows::core::Result<()> {
                         }
                         continue;
                     }
-                    (ACTION, action @ (RUN | ACT)) if current.is_none() => {
+                    (ACTION, action @ (RUN | ACT | LIVE)) if current.is_none() => {
                         ui.clear();
                         match ui.request(action) {
                             Ok(args) => {
@@ -378,13 +393,18 @@ fn run() -> windows::core::Result<()> {
                                 if requests
                                     .send(Request {
                                         args,
+                                        live: action == LIVE,
                                         cancelled: cancelled.clone(),
                                     })
                                     .is_ok()
                                 {
                                     current = Some(cancelled);
                                     ui.set_busy(true);
-                                    ui.append("Working…");
+                                    ui.append(if action == LIVE {
+                                        "Connecting Live voice…"
+                                    } else {
+                                        "Working…"
+                                    });
                                 } else {
                                     ui.append("The Freefall worker stopped. Close and reopen Freefall.");
                                 }
@@ -403,7 +423,7 @@ fn run() -> windows::core::Result<()> {
                                         && MessageBoxW(
                                             Some(ui.window),
                                             PCWSTR(text.as_ptr()),
-                                            w!("Allow screen sharing?"),
+                                            w!("Allow sharing?"),
                                             MB_YESNO | MB_ICONQUESTION | MB_DEFBUTTON2,
                                         ) == IDYES;
                                     let _ = reply.send(yes);

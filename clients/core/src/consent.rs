@@ -32,6 +32,7 @@ pub struct Gate {
     ask: Ask,
     /// What is shared and how to stop, printed once the user said yes.
     sharing: Option<String>,
+    microphone: bool,
 }
 
 #[derive(Serialize, Deserialize, Default)]
@@ -46,6 +47,7 @@ impl Gate {
             yes,
             ask,
             sharing: None,
+            microphone: false,
         }
     }
 
@@ -53,6 +55,15 @@ impl Gate {
     /// the question.
     pub fn sharing(mut self, line: String) -> Self {
         self.sharing = Some(line);
+        self
+    }
+
+    /// The permission to share text and screenshots does not cover a live mic.
+    /// A Live session always asks, even for previously accepted recipients.
+    pub(crate) fn live(mut self) -> Self {
+        self.path = None;
+        self.yes = false;
+        self.microphone = true;
         self
     }
 
@@ -108,10 +119,16 @@ impl Gate {
             } else {
                 String::new()
             };
-            let question = format!(
-                "Freefall sends your screen, the text you type and the text of the app you use to {whom}, \
-                 while this run lasts.{changed} No screen is sent before you accept."
-            );
+            let question = if self.microphone {
+                format!(
+                    "Live voice streams your microphone, screen and app context to {whom}. Select Stop to end sharing."
+                )
+            } else {
+                format!(
+                    "Freefall sends your screen, the text you type and the text of the app you use to {whom}, \
+                     while this run lasts.{changed} No screen is sent before you accept."
+                )
+            };
             let answer = (self.ask)(&question);
             let yes = answer.as_deref().is_some_and(|a| {
                 let a = a.trim().to_ascii_lowercase();

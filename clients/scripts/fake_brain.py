@@ -19,6 +19,9 @@ from freefall.server import Hub, take_owner_token
 
 async def main(args) -> None:
     cfg = Config(provider=args.provider, decider="fake", stt="fake:search", data_dir=args.data_dir)
+    if args.live:
+        cfg.live_provider = "fake:fixture"
+        cfg.grounder = ""
     # FREEFALL_OWNER_TOKEN, as `serve` reads it: tests of the owner proof set it.
     hub = Hub(cfg, owner_token=take_owner_token())
     async with serve(hub.websocket, "127.0.0.1", 0, max_size=8 << 20, origins=[None]) as server:
@@ -30,5 +33,6 @@ async def main(args) -> None:
 if __name__ == "__main__":
     ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     ap.add_argument("--provider", default="fake:demo")
+    ap.add_argument("--live", action="store_true")
     ap.add_argument("--data-dir", required=True)
     asyncio.run(main(ap.parse_args()))

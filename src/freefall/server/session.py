@@ -501,6 +501,11 @@ class Session:
             # Speech-to-text runs on this Mac (whisper-local): the app says
             # "your voice stays on this Mac" only when its brain reports this.
             voice_local=voice_stays_local(self.cfg),
+            **(
+                {"live_provider": self.default_live_provider(), "grounder": self.cfg.grounder}
+                if "live.config" in self.capabilities
+                else {}
+            ),
             **({"routines": True} if "routines" in self.capabilities else {}),
             **({"owner_proof": self.owner_proof} if self.owner_proof else {}),
         )
@@ -1443,6 +1448,20 @@ class Session:
             return False
         return self.owner or getattr(self.cfg, "drive_allowed", False) is True
 
+    def default_live_provider(self) -> str:
+        from ..live import DEFAULT_LIVE
+
+        if (
+            self.platform == "windows"
+            and "live.config" in self.capabilities
+            and self.cfg.live_provider == DEFAULT_LIVE
+            and "live_provider" not in self.cfg.named
+        ):
+            # Prefer a full-duplex backend for the Windows Live client. Its
+            # fallback path stays with the same provider when it is unavailable.
+            return "gemini-duplex:gemini-live-duplex-1"
+        return self.cfg.live_provider
+
     async def live_start(self, provider=None, speak=False):
         from ..live import LiveAgent, ProviderGrounder, Resolver, fallbacks, make_backend
 
@@ -1452,7 +1471,7 @@ class Session:
         cfg = self.cfg
         if provider is not None and not isinstance(provider, str):
             raise ValueError("invalid live provider")
-        spec = provider or cfg.live_provider
+        spec = provider or self.default_live_provider()
         # The app that started the brain sends the user's Live choice; any
         # other client picks only what the brain's config allows (#957/#958).
         if provider and not self.owner:

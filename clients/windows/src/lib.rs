@@ -136,7 +136,7 @@ pub fn explain(error: String) -> String {
 #[cfg(windows)]
 fn real(a: &Args, owner_token: Option<String>, output: impl FnMut(String)) -> Result<(), String> {
     win::init()?;
-    run_with_consent(a, owner_token, Gate::terminal(a.yes), || false, output)
+    run_with_consent(a, owner_token, Gate::terminal(a.yes), false, || false, output)
 }
 
 #[cfg(windows)]
@@ -144,6 +144,7 @@ fn run_with_consent(
     a: &Args,
     owner_token: Option<String>,
     consent: Gate,
+    live: bool,
     cancelled: impl Fn() -> bool + 'static,
     output: impl FnMut(String),
 ) -> Result<(), String> {
@@ -170,7 +171,21 @@ fn run_with_consent(
         consent: Some(consent.sharing(disclosure(a))),
         owner_token,
     };
-    runner::run_with_output(CLIENT_NAME, a, backends, hooks, output)
+    if live {
+        freefall_client_core::live::run(
+            CLIENT_NAME,
+            a,
+            backends,
+            hooks,
+            || {
+                let mut microphone = win::mic::Microphone::start()?;
+                Ok(move || microphone.next_chunk())
+            },
+            output,
+        )
+    } else {
+        runner::run_with_output(CLIENT_NAME, a, backends, hooks, output)
+    }
 }
 
 #[cfg(not(windows))]

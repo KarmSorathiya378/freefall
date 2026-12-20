@@ -338,6 +338,26 @@ def _session(owner=True, **cfg):
     return s
 
 
+@pytest.mark.parametrize(
+    ("platform", "capabilities", "named", "expected"),
+    [
+        ("windows", ["live.config"], frozenset(), "gemini-duplex:gemini-live-duplex-1"),
+        ("windows", ["live.config"], frozenset({"live_provider"}), DEFAULT_LIVE),
+        ("windows", [], frozenset(), DEFAULT_LIVE),
+        ("macos", ["live.config"], frozenset(), DEFAULT_LIVE),
+    ],
+)
+def test_live_negotiation_names_the_provider_it_will_start(platform, capabilities, named, expected):
+    async def run():
+        s = _session(named=named)
+        await s.create({"platform": platform, "capabilities": capabilities})
+        created = s.emit.await_args_list[0].kwargs
+        assert created.get("live_provider") == (expected if "live.config" in capabilities else None)
+        assert s.default_live_provider() == expected
+
+    asyncio.run(run())
+
+
 def test_live_start_falls_back_to_the_same_company(monkeypatch, capsys):
     monkeypatch.setitem(FALLBACKS, ("fake", "primary"), ("fake:fixture",))
     real_connect = FakeLiveBackend.connect
