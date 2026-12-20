@@ -13,7 +13,7 @@ clean Windows does not have.
 what the sources say. It fails unless the package has:
   - the launchers, the client, the brain's python.exe and LICENSE.txt, at
     their paths under the install folder;
-  - the Start menu entry "Freefall" running freefall.cmd;
+  - the Start menu entry "Freefall" opening the desktop app;
   - bin\\ added to PATH;
   - the setup pages (license, progress, a last page naming the folder);
   - the upgrade code of every earlier release, so it upgrades in place.
@@ -41,6 +41,7 @@ REQUIRED_FILES = (
     "freefall-brain.cmd",
     "bin\\freefall-brain.cmd",
     "bin\\freefall-windows.exe",
+    "bin\\freefall-desktop.exe",
     "brain\\python\\python.exe",
     "LICENSE.txt",
 )
@@ -200,8 +201,8 @@ def problems(tables: dict[str, Table]) -> list[str]:
     if "Shortcut" not in tables:
         out.append("no Shortcut table: no Start menu entry")
     else:
-        launcher = shipped.get("freefall.cmd")
-        targets = {"[installfolder]freefall.cmd"} | ({f"[#{launcher}]".lower()} if launcher else set())
+        desktop = shipped.get("bin\\freefall-desktop.exe")
+        targets = {"[installfolder]bin\\freefall-desktop.exe"} | ({f"[#{desktop}]".lower()} if desktop else set())
         entry = [
             s
             for s in tables["Shortcut"]
@@ -210,7 +211,7 @@ def problems(tables: dict[str, Table]) -> list[str]:
             and s.get("Target", "").lower() in targets
         ]
         if not entry:
-            out.append("Shortcut table: no Start menu entry Freefall running freefall.cmd")
+            out.append("Shortcut table: no Start menu entry Freefall opening the desktop app")
 
     if not any(
         re.fullmatch(r"[=+!*-]*PATH", e.get("Name", ""), re.IGNORECASE) and "[INSTALLFOLDER]bin" in e.get("Value", "")

@@ -209,10 +209,88 @@ pub fn run_with_output(
     if a.text.is_some() && a.seconds == 0 {
         return Err(TASK_TIMEOUT.into());
     }
+    let consent = hooks.consent.take();
+    let (mut c, created) = connect_session(client_name, a, backends, hooks, false, &mut output)?;
+    // No request, no frame: a bare launch (the Linux menu entry, the Windows
+    // Start menu check) only checks the connection and sends no frame. The
+    // binaries give such a run the fake backends, so no screen backend (on
+    // Wayland, the screen-share dialog) is even opened.
+    let Some(text) = &a.text else {
+        output(NO_SCREEN_SENT.into());
+        return Ok(());
+    };
+    // Real runs: the user accepts the recipients before the first frame.
+    if let Some(mut gate) = consent {
+        // A brain on another machine receives the screen itself.
+        let mut recipients = disclosure::recipients(&created, &disclosure::env_base_url);
+        recipients.extend(disclosure::brain_recipient(&a.brain));
+        gate.check(&recipients, &mut output)?;
+    }
+    c.poll_user()?;
+    if let Some(reason) = c.stop_reason() {
+        output(format!("stopped: {reason}"));
+        return Ok(());
+    }
+    let sent = c.capture_once()?;
+    for line in log_lines("capture", c.log.drain(..)) {
+        output(line);
+    }
+    if !sent {
+        // A refused first capture (Private-mode plan or guard) used to leave
+        // no trace: the run exited 0 with nothing on screen (#793).
+        output("first capture sent no frame".into());
+    }
+    c.poll_user()?;
+    if let Some(reason) = c.stop_reason() {
+        output(format!("stopped: {reason}"));
+        return Ok(());
+    }
+    c.send_text(text)?;
+    let start = Instant::now();
+    let outcome = wait_for_task(&mut c, Duration::from_secs(a.seconds), || start.elapsed(), &mut output);
+    // Exit: let go of anything the agent still holds (the Drop does it too,
+    // for error paths; this one reports what was released).
+    let released = c.release_input();
+    for r in &c.results {
+        output(format!(
+            "{} ok={} {}",
+            r.cmd_id,
+            r.ok,
+            r.error.as_deref().unwrap_or_default()
+        ));
+    }
+    if let Some(reason) = c.stop_reason() {
+        output(format!("stopped: {reason}"));
+    }
+    if !released.is_empty() {
+        output(format!("released: {}", released.join(", ")));
+    }
+    // Windows Background input refusals, one hint per command (public #900).
+    for hint in c.refusal_hints() {
+        output(hint);
+    }
+    // The rest of the session log: capture refusals, brain errors,
+    // confirmations and release failures (public #907, #806).
+    for line in log_lines("log", c.log.drain(..)) {
+        output(line);
+    }
+    outcome
+}
+
+/// Share the same OS scope, owner verification, and session setup for typed and live requests.
+pub(crate) fn connect_session(
+    client_name: &str,
+    a: &Args,
+    backends: Backends,
+    hooks: RunHooks,
+    live: bool,
+    mut output: impl FnMut(String),
+) -> Result<(Client<WsTransport>, crate::protocol::SessionCreated), String> {
     let mut cfg = ClientConfig::new(client_name);
+    cfg.live = live;
     // A brain this launch started proves its token before anything is sent
     // (Session::start fails otherwise); any other brain is named unverified.
-    cfg.owner_token = hooks.owner_token.clone().or_else(|| owner::from_env(&a.brain));
+    cfg.owner_token = hooks.owner_token.or_else(|| owner::from_env(&a.brain));
     let verified = cfg.owner_token.is_some();
     cfg.mode = a.mode;
     if let Some(name) = &a.private {
@@ -244,63 +322,7 @@ pub fn run_with_output(
         output(format!("{NOT_VERIFIED} at {}", a.brain));
     }
     output(disclosure::line(&created, &disclosure::env_base_url));
-    // No request, no frame: a bare launch (the Linux menu entry, the Windows
-    // Start menu check) only checks the connection and sends no frame. The
-    // binaries give such a run the fake backends, so no screen backend (on
-    // Wayland, the screen-share dialog) is even opened.
-    let Some(text) = &a.text else {
-        output(NO_SCREEN_SENT.into());
-        return Ok(());
-    };
-    // Real runs: the user accepts the recipients before the first frame.
-    if let Some(gate) = &mut hooks.consent {
-        // A brain on another machine receives the screen itself.
-        let mut recipients = disclosure::recipients(&created, &disclosure::env_base_url);
-        recipients.extend(disclosure::brain_recipient(&a.brain));
-        gate.check(&recipients, &mut output)?;
-    }
-    let sent = c.capture_once()?;
-    for line in log_lines("capture", c.log.drain(..)) {
-        output(line);
-    }
-    if !sent {
-        // A refused first capture (Private-mode plan or guard) used to leave
-        // no trace: the run exited 0 with nothing on screen (#793).
-        output("first capture sent no frame".into());
-    }
-    c.send_text(text)?;
-    let start = Instant::now();
-    let outcome = wait_for_task(&mut c, Duration::from_secs(a.seconds), || start.elapsed());
-    // Exit: let go of anything the agent still holds (the Drop does it too,
-    // for error paths; this one reports what was released).
-    let released = c.release_input();
-    for r in &c.results {
-        output(format!(
-            "{} ok={} {}",
-            r.cmd_id,
-            r.ok,
-            r.error.as_deref().unwrap_or_default()
-        ));
-    }
-    for s in &c.said {
-        output(format!("say: {s}"));
-    }
-    if c.stopped() {
-        output("stopped: Esc pressed twice".into());
-    }
-    if !released.is_empty() {
-        output(format!("released: {}", released.join(", ")));
-    }
-    // Windows Background input refusals, one hint per command (public #900).
-    for hint in c.refusal_hints() {
-        output(hint);
-    }
-    // The rest of the session log: capture refusals, brain errors,
-    // confirmations and release failures (public #907, #806).
-    for line in log_lines("log", c.log.drain(..)) {
-        output(line);
-    }
-    outcome
+    Ok((c, created))
 }
 
 /// Session log lines for the terminal, each with `prefix`. A run whose
@@ -330,6 +352,7 @@ fn wait_for_task<T: Transport>(
     c: &mut Client<T>,
     budget: Duration,
     mut elapsed: impl FnMut() -> Duration,
+    mut output: impl FnMut(String),
 ) -> Result<(), String> {
     let mut last_frame = Duration::ZERO;
     loop {
@@ -346,6 +369,7 @@ fn wait_for_task<T: Transport>(
             return Ok(()); // Esc twice while a batch ran
         }
         match event {
+            Some(BrainEvent::Say(reply)) => output(format!("say: {}", reply.text)),
             Some(BrainEvent::TaskUpdated(t)) => match t.state.as_str() {
                 "done" => return Ok(()),
                 "stopped" => return Err("task stopped".into()),
@@ -703,7 +727,7 @@ mod tests {
             // loop waits out the whole budget and says "timed out".
             let budget = Duration::from_secs(30);
             let mut clock = [0, 0, 0, 0].into_iter().map(Duration::from_secs);
-            let outcome = wait_for_task(&mut c, budget, || clock.next().unwrap_or(budget));
+            let outcome = wait_for_task(&mut c, budget, || clock.next().unwrap_or(budget), |_| {});
             assert_eq!(outcome, Err(message.to_string()), "{client} {code}");
         }
     }
@@ -739,7 +763,7 @@ mod tests {
             // The first read reaches the one-second refresh boundary.
             let budget = Duration::from_secs(seconds);
             let mut clock = [0, 1, 1, 1].into_iter().map(Duration::from_secs);
-            let outcome = wait_for_task(&mut c, budget, || clock.next().unwrap_or(budget));
+            let outcome = wait_for_task(&mut c, budget, || clock.next().unwrap_or(budget), |_| {});
             assert_eq!(outcome, expected);
             assert_eq!(*h.grabs.borrow(), frames);
             assert_eq!(h.ax_reads.borrow().len(), frames as usize);
@@ -748,6 +772,33 @@ mod tests {
         check(&["stopped"], 2, Err("task stopped".into()), 1);
         check(&["active"], 1, Err(TASK_TIMEOUT.into()), 1);
         check(&["active", "done"], 2, Ok(()), 2);
+    }
+
+    #[test]
+    fn output_reports_a_reply_before_the_task_finishes() {
+        use crate::protocol::{encode, ev};
+        use crate::transport::mem_pair;
+        use serde_json::json;
+
+        let (transport, mut brain) = mem_pair();
+        let (backends, _) = fakes::backends(None);
+        let mut client = Client::new(ClientConfig::new("test"), transport, backends);
+        let reply = json!({"text": "first reply"});
+        brain.send_text(encode(ev::SAY, Some("s_1"), 0.0, 1, &reply)).unwrap();
+        let start = Instant::now();
+        let outcome = wait_for_task(
+            &mut client,
+            Duration::from_secs(1),
+            || start.elapsed(),
+            |line| {
+                assert_eq!(line, "say: first reply");
+                let done = json!({"task_id": 1, "state": "done", "title": "test"});
+                brain
+                    .send_text(encode(ev::TASK_UPDATED, Some("s_1"), 0.0, 2, &done))
+                    .unwrap();
+            },
+        );
+        assert_eq!(outcome, Ok(()));
     }
 
     #[test]

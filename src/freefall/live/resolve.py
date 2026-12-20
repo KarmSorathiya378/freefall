@@ -100,6 +100,14 @@ STOP = {
 INTERACTIVE = (
     TEXT_ROLES | BUTTON_ROLES | {"AXCell", "AXRow", "AXMenuBarItem", "AXDisclosureTriangle", "AXImage", "AXStaticText"}
 )
+NORMALIZED_ROLES = {role[2:].lower(): role for role in INTERACTIVE}
+NORMALIZED_ROLES.update(field="AXTextField", radio="AXRadioButton", text="AXStaticText")
+
+
+def match_role(candidate: dict) -> str:
+    """Match both native AX names and the normalized Windows/Linux roles."""
+    raw = candidate.get("role", "")
+    return NORMALIZED_ROLES.get(raw, raw)
 
 
 def words(text: str) -> list[str]:
@@ -141,7 +149,7 @@ def score_candidate(target_words: list[str], roles: set[str] | None, c: dict) ->
             1 for w in target_words if w in cw or any(x.startswith(w) or w.startswith(x) for x in cw if len(x) > 2)
         )
         s = hit / len(target_words)
-    role = c.get("role", "")
+    role = match_role(c)
     if roles:
         s = s + 0.3 if role in roles else s * 0.5
     if role == "AXStaticText":
@@ -180,10 +188,11 @@ def match_ax(target: str, candidates: list[dict], threshold: float = 0.5) -> tup
     group = [(s, c) for s, c in scored if s >= best - 0.15]
     counts: dict[str, int] = {}
     for _, c in group:
-        counts[c.get("role", "")] = counts.get(c.get("role", ""), 0) + 1
+        role = match_role(c)
+        counts[role] = counts.get(role, 0) + 1
     role = max(counts, key=lambda r: (counts[r], r in INTERACTIVE and r != "AXStaticText"))
     group = sorted(
-        (c for _, c in group if c.get("role", "") == role), key=lambda c: (round(c.get("y", 0) / 8), c.get("x", 0))
+        (c for _, c in group if match_role(c) == role), key=lambda c: (round(c.get("y", 0) / 8), c.get("x", 0))
     )
     if not group:
         return None

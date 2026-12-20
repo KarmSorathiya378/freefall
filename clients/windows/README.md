@@ -1,5 +1,59 @@
 # Freefall for Windows
 
+Install the x64 MSI and open **Freefall** from Start. The desktop app starts
+the bundled brain once and keeps it warm until you close Freefall.
+
+1. Type a task, or use Windows voice typing (**Win+H**) in the task field.
+2. Select **Preview** or press **Enter** to plan. To act, enter a running app's
+   executable name (for example, `notepad`) and select **Act in app**. This
+   shares only that app's windows and uses Background mode.
+3. Review the screen-sharing recipients before the first frame. Replies
+   appear in Activity as they arrive. Select **Stop** or press **Esc** twice
+   to cancel. **Ctrl+Alt+Space** brings the window forward while it is open.
+
+### Live voice
+
+Choose **Live voice**, review the microphone and screen-sharing prompt, and
+speak when Activity says **Listening**. Freefall connects to a realtime model
+and streams microphone audio as you speak. The model can respond or act when
+it has enough context, without Enter or a separate prompt submission. Leave
+the target blank to preview, or choose a running app to act within its windows.
+**Stop**, **Esc** twice, or closing Freefall ends the session.
+
+Set `GEMINI_API_KEY` in the environment of Freefall for the default Gemini
+realtime model. Windows prefers Gemini Live Duplex and falls back to Gemini
+Live when needed. To choose a different backend, set `FREEFALL_LIVE_PROVIDER`
+before launching Freefall. How early the model acts depends on its voice turn
+detection and response time.
+
+The app uses the brain's configured model and environment variables. For an
+offline preview on an installed copy, close Freefall, open PowerShell and run:
+
+```powershell
+$env:FREEFALL_PROVIDER = "fake:demo"
+$env:FREEFALL_DECIDER = "local"
+freefall-desktop.exe
+```
+
+For a source build, install the brain as described in [CONTRIBUTING.md](../../CONTRIBUTING.md),
+run `freefall serve --provider fake:demo --decider local` in one terminal, and
+run the app in another:
+
+```powershell
+cargo run --locked --manifest-path clients/Cargo.toml -p freefall-windows --bin freefall-desktop
+```
+
+To build the Windows x64 installer with Python 3.13 and the repository's pinned
+Rust toolchain:
+
+```powershell
+pwsh clients/windows/packaging/build-msi.ps1 -HostPython python -Version 0.3.1
+```
+
+The MSI is written to `clients/windows/packaging/out/`.
+
+## Command-line client
+
 The Windows client: the shared Rust core (`../core`) plus real Windows
 backends. One binary, `freefall-windows`, talks to the brain over the loopback
 WebSocket like the macOS app does.
@@ -116,10 +170,10 @@ particular apps, Windows versions and display configurations.
 ## Packaging
 
 `packaging/build-msi.ps1` builds `Freefall-<version>-x64.msi` (WiX 5, pinned):
-the release client in `bin\` (added to PATH), the python.org Windows
+the desktop app and command-line client in `bin\` (added to PATH), the python.org Windows
 embeddable Python in `brain\python\` (version and SHA-256 pinned in the
 script), the brain and its dependencies next to it, `freefall-brain.cmd`
-to start it on loopback, and `freefall.cmd`, the Start menu entry. Only
+to start it on loopback, and `freefall.cmd` for an interactive terminal session. Only
 `bin\` goes on PATH, so `bin\freefall-brain.cmd` runs the brain launcher one
 folder up: `freefall-brain.cmd` (arguments pass through, e.g. `--port 8799`)
 and `freefall-windows` both work by name in a new terminal (public #1105).
@@ -133,13 +187,13 @@ and `freefall-windows` both work by name in a new terminal (public #1105).
   stops it when the run ends; the brain also exits when the client's pipe to
   it closes. If the brain exits before it listens, never listens, or dies
   during the run, the error ends with the brain's own output, one `brain:`
-  line each. `--fake` never starts one (it is the Start menu entry's check),
+  line each. `--fake` never starts one (it is the terminal launcher's check),
   and a client outside an install adds how to start a brain to "cannot reach
   the brain".
 
-- **The brain proves it is ours.** A brain the client or the Start menu entry
-  starts gets a fresh 32-byte owner token in `FREEFALL_OWNER_TOKEN` (the
-  entry makes it with the bundled Python). Every client run sends a fresh
+- **The brain proves it is ours.** A brain started by the desktop app,
+  command-line client or terminal launcher gets a fresh 32-byte owner token
+  in `FREEFALL_OWNER_TOKEN`. Every client run sends a fresh
   nonce and HMAC-SHA256(token, "freefall owner app\n" + nonce) in
   `session.create` and needs HMAC-SHA256(token, "freefall owner brain\n" +
   nonce) back in `session.created`: the Mac app's handshake. Until then the
@@ -156,8 +210,7 @@ and `freefall-windows` both work by name in a new terminal (public #1105).
   `freefall-windows` in a terminal, while that brain runs is refused by
   it: the client says "another Freefall is running ... Close that Freefall
   first (on Windows, the "Freefall brain" window on the taskbar)" and exits
-  3, and the Start menu entry prints "Freefall is already running" at once
-  instead of waiting a minute for a second brain that cannot get the port.
+  3 in the terminal and reports the reason in Activity in the desktop app.
   If the first launch's brain window was closed, `freefall-windows` starts
   its own brain with a fresh token.
 

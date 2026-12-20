@@ -10,15 +10,23 @@ memory and nothing is written outside --data-dir.
 import argparse
 import asyncio
 import sys
+from pathlib import Path
 
 from websockets.asyncio.server import serve
 
 from freefall.config import Config
+from freefall.safety import acting
 from freefall.server import Hub, take_owner_token
 
 
 async def main(args) -> None:
     cfg = Config(provider=args.provider, decider="fake", stt="fake:search", data_dir=args.data_dir)
+    if args.live:
+        cfg.live_provider = "fake:fixture"
+        cfg.grounder = ""
+        # This scripted fixture posts to an input recorder. Give it a separate
+        # test lock so parallel fixtures cannot interrupt its timing runs.
+        acting.lock_path = lambda: Path(args.data_dir) / acting.FILE_NAME
     # FREEFALL_OWNER_TOKEN, as `serve` reads it: tests of the owner proof set it.
     hub = Hub(cfg, owner_token=take_owner_token())
     async with serve(hub.websocket, "127.0.0.1", 0, max_size=8 << 20, origins=[None]) as server:
@@ -30,5 +38,6 @@ async def main(args) -> None:
 if __name__ == "__main__":
     ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     ap.add_argument("--provider", default="fake:demo")
+    ap.add_argument("--live", action="store_true")
     ap.add_argument("--data-dir", required=True)
     asyncio.run(main(ap.parse_args()))

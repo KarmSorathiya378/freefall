@@ -26,6 +26,8 @@ pub struct ClientConfig {
     /// `client` in session.create, e.g. "freefall-windows/0.2".
     pub client_name: String,
     pub mode: Mode,
+    /// Ask the brain for Live disclosure fields during session negotiation.
+    pub live: bool,
     pub scope: CaptureScope,
     pub drive_consent: bool,
     pub confirm: ConfirmPolicy,
@@ -43,6 +45,7 @@ impl ClientConfig {
         ClientConfig {
             client_name: client_name.to_string(),
             mode: Mode::DryRun,
+            live: false,
             scope: CaptureScope::FullScreen { display: 1 },
             drive_consent: false,
             confirm: ConfirmPolicy::Deny,
@@ -127,6 +130,7 @@ pub struct Client<T: Transport> {
     ids: u64,
     pub session: Option<String>,
     seq: u32,
+    audio_seq: u32,
     frames: VecDeque<(u32, Mapping)>,
     guard: FrameGuard,
     tables: VecDeque<(String, Vec<AxElement>)>,
@@ -164,6 +168,7 @@ impl<T: Transport> Client<T> {
             ids: 0,
             session: None,
             seq: 0,
+            audio_seq: 0,
             frames: VecDeque::new(),
             guard,
             tables: VecDeque::new(),
@@ -191,6 +196,10 @@ impl<T: Transport> Client<T> {
         self.stopped
     }
 
+    pub fn stop_reason(&self) -> Option<&str> {
+        self.arbiter.kill.reason()
+    }
+
     fn send(&mut self, kind: &str, data: &impl Serialize) -> Result<(), String> {
         self.ids += 1;
         let text = encode(kind, self.session.as_deref(), self.now(), self.ids, data);
@@ -214,6 +223,9 @@ impl<T: Transport> Client<T> {
         let mut capabilities = vec![CAPABILITIES[0].to_string()];
         if target_app.is_some() {
             capabilities.push(CAPABILITIES[1].to_string()); // element tables need a bound target
+        }
+        if self.cfg.live {
+            capabilities.push("live.config".into());
         }
         // The brain uses the first display until the frame metadata arrives.
         let mut displays = self.b.capture.displays();
@@ -249,44 +261,52 @@ impl<T: Transport> Client<T> {
         }
         self.send(ev::SESSION_CREATE, &create)?;
         let deadline = Instant::now() + timeout;
-        let Some(expected) = expected else {
-            while Instant::now() < deadline {
-                let event = self.pump(deadline - Instant::now()).map_err(another_freefall)?;
-                if let Some(BrainEvent::SessionCreated(c)) = event {
-                    return Ok(c);
-                }
+        let handshake_error = |error: String| {
+            if expected.is_some() {
+                format!("{NOT_OURS} ({error})")
+            } else {
+                error
             }
-            return Err("no session.created from the brain".into());
         };
-        // Until the brain proves the token, nothing it sends is acted on:
-        // only session.created is read and every other event is dropped (no
-        // command runs, no element table or confirmation reply goes out), as
-        // in the Mac app. A brain started with a token closes a session that
-        // does not prove it; one that does not answer is no more ours.
-        while Instant::now() < deadline {
-            let text = match self.t.recv(deadline - Instant::now()) {
+        // Until session.created (and the owner's proof, when required),
+        // ignore every other event. Commands and queries must not run
+        // during negotiation, before the runner has asked for consent.
+        while let Some(remaining) = deadline.checked_duration_since(Instant::now()) {
+            let text = match self.t.recv(remaining) {
                 Ok(None) | Ok(Some(Incoming::Binary(_))) => continue,
                 Ok(Some(Incoming::Text(t))) => t,
                 Ok(Some(Incoming::Closed)) => {
                     let why = closed(self.t.close_reason());
-                    return Err(another_freefall(format!("{NOT_OURS} ({why})")));
+                    return Err(another_freefall(handshake_error(why)));
                 }
-                Err(e) => return Err(format!("{NOT_OURS} ({e})")),
+                Err(e) => return Err(another_freefall(handshake_error(e))),
             };
             let Ok(BrainEvent::SessionCreated(c)) = BrainEvent::parse(&text) else {
                 continue;
             };
-            if !c.owner_proof.as_deref().is_some_and(|p| owner::matches(p, &expected)) {
+            if let Some(expected) = &expected
+                && !c.owner_proof.as_deref().is_some_and(|p| owner::matches(p, expected))
+            {
                 return Err(NOT_OURS.into());
             }
             self.handle(&BrainEvent::SessionCreated(c.clone()))?;
             return Ok(c);
         }
-        Err(format!("{NOT_OURS} (no session.created from the brain)"))
+        Err(handshake_error("no session.created from the brain".into()))
     }
 
     pub fn send_text(&mut self, text: &str) -> Result<(), String> {
         self.send(ev::INPUT_TEXT_APPEND, &json!({ "text": text }))
+    }
+
+    pub(crate) fn start_live(&mut self) -> Result<(), String> {
+        self.send(ev::LIVE_START, &json!({}))
+    }
+
+    pub(crate) fn send_audio(&mut self, pcm: &[u8]) -> Result<(), String> {
+        self.audio_seq = self.audio_seq.wrapping_add(1);
+        self.t
+            .send_binary(media::encode(MediaKind::AudioIn, self.now(), self.audio_seq, pcm))
     }
 
     /// Capture and send one frame if the scope allows it, then the target's
@@ -460,7 +480,10 @@ impl<T: Transport> Client<T> {
                     },
                 )?;
             }
-            BrainEvent::TaskUpdated(_) | BrainEvent::Other(_) => {}
+            BrainEvent::TaskUpdated(_)
+            | BrainEvent::LiveState(_)
+            | BrainEvent::LiveTranscript(_)
+            | BrainEvent::Other(_) => {}
         }
         Ok(())
     }

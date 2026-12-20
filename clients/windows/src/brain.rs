@@ -55,6 +55,14 @@ pub fn command(python: &Path, addr: SocketAddr, token: &str) -> Command {
         // A brain given an owner token serves only the app holding it.
         // The brain reads it once and removes it from its environment.
         .env(owner::TOKEN_ENV, token);
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        use windows::Win32::System::Threading::CREATE_NO_WINDOW;
+
+        // The desktop launcher has no console. Keep the bundled brain silent.
+        cmd.creation_flags(CREATE_NO_WINDOW.0);
+    }
     cmd
 }
 
@@ -95,6 +103,7 @@ impl StartedBrain {
         }
         let mut brain = StartedBrain { child, output, readers };
         let start = Instant::now();
+        let mut retry = Duration::from_millis(25);
         loop {
             if let Ok(Some(status)) = brain.child.try_wait() {
                 brain.stop();
@@ -115,7 +124,8 @@ impl StartedBrain {
                     brain.printed()
                 ));
             }
-            std::thread::sleep(Duration::from_millis(200));
+            std::thread::sleep(retry.min(wait.saturating_sub(start.elapsed())));
+            retry = (retry * 2).min(Duration::from_millis(100));
         }
     }
 

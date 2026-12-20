@@ -53,15 +53,26 @@ fn brain() -> Option<FakeBrain> {
 
 /// The fake brain, started with `token` as its owner token (as a launcher does).
 fn brain_with_token(token: Option<&str>) -> Option<FakeBrain> {
+    start_brain(token, false)
+}
+
+fn start_brain(token: Option<&str>, live: bool) -> Option<FakeBrain> {
     let Ok(python) = std::env::var("FREEFALL_PYTHON") else {
         eprintln!("skipped: set FREEFALL_PYTHON to a Python with the brain installed");
         return None;
     };
     let root = repo();
-    let data = root.join(".scratch/fake-brain");
+    let data = if live {
+        // The scripted Live process keeps its test-only lock in this directory.
+        root.join(".scratch/fake-brain-live")
+            .join(std::process::id().to_string())
+    } else {
+        root.join(".scratch/fake-brain")
+    };
     std::fs::create_dir_all(&data).unwrap();
     let mut child = Command::new(python)
         .arg(root.join("clients/scripts/fake_brain.py"))
+        .args(live.then_some("--live"))
         .arg("--data-dir")
         .arg(&data)
         .current_dir(&root)
@@ -89,6 +100,98 @@ fn brain_with_token(token: Option<&str>) -> Option<FakeBrain> {
         child,
         url: format!("ws://127.0.0.1:{port}/v1/session"),
     })
+}
+
+#[test]
+fn live_voice_acts_after_speech_without_submitting_text() {
+    use std::cell::Cell;
+    use std::rc::Rc;
+
+    use freefall_client_core::consent::Gate;
+    use freefall_client_core::live;
+    use freefall_client_core::runner::{RunHooks, parse_args};
+    use freefall_client_core::safety::{UserEvent, UserEventKind};
+
+    let Some(brain) = start_brain(None, true) else { return };
+    let args = ["--brain", &brain.url, "--private", "FixtureApp", "--mode", "background"].map(String::from);
+    let args = parse_args(&args).unwrap();
+    let (backends, controls) = fakes::backends(Some(APP));
+    controls.tree.borrow_mut().push(AxNode {
+        role: "field".into(),
+        title: Some("search field".into()),
+        enabled: true,
+        owner: Some(APP),
+        rect: [540, 340, 200, 40],
+        ..Default::default()
+    });
+    let first_action = Rc::new(Cell::new(None));
+    let speech_end = Rc::new(Cell::new(None));
+    let start = Instant::now();
+    let acted = controls.acted.clone();
+    let posted = controls.posted.clone();
+    let action = first_action.clone();
+    let stop = UserEvent {
+        kind: UserEventKind::Stop,
+        tag: 0,
+        t: 0.0,
+    };
+    let hooks = RunHooks {
+        target: APP,
+        owner_token: None,
+        consent: Some(Gate::new(
+            None,
+            false,
+            Box::new(|notice| {
+                assert!(notice.contains("microphone"));
+                Some("yes".into())
+            }),
+        )),
+        user_events: Box::new(move || {
+            if !acted.borrow().is_empty() || !posted.borrow().is_empty() {
+                action.set(Some(Instant::now()));
+                vec![stop]
+            } else if start.elapsed() >= Duration::from_secs(5) {
+                vec![stop]
+            } else {
+                vec![]
+            }
+        }),
+    };
+    live::run(
+        "freefall-windows/test",
+        &args,
+        backends,
+        hooks,
+        || {
+            let mut index = 0;
+            let mut next = Instant::now();
+            let speech_end = speech_end.clone();
+            Ok(move || {
+                if Instant::now() < next {
+                    return Ok(None);
+                }
+                next = Instant::now() + Duration::from_millis(20);
+                index += 1;
+                let pcm = if index <= 15 {
+                    speech_end.set(Some(Instant::now()));
+                    [0, 0x20]
+                } else {
+                    [0, 0]
+                };
+                Ok(Some(pcm.repeat(480)))
+            })
+        },
+        |line| println!("{line}"),
+    )
+    .unwrap();
+    let delay = first_action
+        .get()
+        .expect("Live model never acted")
+        .duration_since(speech_end.get().unwrap());
+    println!(
+        "Fake Live provider: {:.0} ms from synthetic speech end to first action (includes simulated endpointing)",
+        delay.as_secs_f64() * 1000.0
+    );
 }
 
 fn run_demo(c: &mut Client<WsTransport>) {
