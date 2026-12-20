@@ -20,6 +20,11 @@ it has enough context, without Enter or a separate prompt submission. Leave
 the target blank to preview, or choose a running app to act within its windows.
 **Stop**, **Esc** twice, or closing Freefall ends the session.
 
+Use **Mute mic** to release the microphone while keeping the session open.
+Select **Unmute mic** to resume. To send a typed follow-up, enter it in the
+task field and press **Enter** or select **Send text**. Typed follow-ups use
+the configured text planner in the current session.
+
 Set `GEMINI_API_KEY` in the environment of Freefall for the default Gemini
 realtime model. Windows prefers Gemini Live Duplex and falls back to Gemini
 Live when needed. To choose a different backend, set `FREEFALL_LIVE_PROVIDER`

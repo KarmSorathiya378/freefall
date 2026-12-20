@@ -2,7 +2,7 @@
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::mpsc::{Receiver, Sender, channel, sync_channel};
+use std::sync::mpsc::{Receiver, Sender, SyncSender, channel, sync_channel};
 
 use freefall_client_core::consent::{Gate, default_path};
 use freefall_client_core::protocol::DEFAULT_BRAIN_URL;
@@ -29,6 +29,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
 };
 use windows::core::{PCWSTR, w};
 
+use crate::LiveVoice;
 use crate::brain::{self, Ensured};
 
 const RUN: usize = 101;
@@ -36,13 +37,24 @@ const ACT: usize = 102;
 const STOP: usize = 103;
 const CLOSE: usize = 104;
 const LIVE: usize = 105;
+const MUTE: usize = 106;
 const ACTION: u32 = WM_APP + 1;
 const TIMER: usize = 1;
 
 struct Request {
     args: Args,
-    live: bool,
+    live: Option<LiveVoice>,
     cancelled: Arc<AtomicBool>,
+}
+
+struct ActiveRun {
+    cancelled: Arc<AtomicBool>,
+    voice: Option<VoiceControls>,
+}
+
+struct VoiceControls {
+    prompts: SyncSender<String>,
+    muted: Arc<AtomicBool>,
 }
 
 enum Update {
@@ -130,6 +142,7 @@ struct Controls {
     act: HWND,
     stop: HWND,
     live: HWND,
+    mute: HWND,
     output: HWND,
 }
 
@@ -221,7 +234,8 @@ impl Controls {
             let run = child(w!("BUTTON"), w!("Preview"), button, RUN, [18, 143, 112, 32])?;
             let act = child(w!("BUTTON"), w!("Act in app"), button, ACT, [140, 143, 112, 32])?;
             let live = child(w!("BUTTON"), w!("Live voice"), button, LIVE, [262, 143, 112, 32])?;
-            let stop = child(w!("BUTTON"), w!("Stop"), button, STOP, [384, 143, 94, 32])?;
+            let stop = child(w!("BUTTON"), w!("Stop"), button, STOP, [384, 143, 58, 32])?;
+            let mute = child(w!("BUTTON"), w!("Mute mic"), button, MUTE, [452, 143, 76, 32])?;
             child(w!("STATIC"), w!("Activity"), label, 0, [18, 191, 510, 20])?;
             let output = child(
                 w!("EDIT"),
@@ -236,6 +250,7 @@ impl Controls {
             // The system yellow border remains visible around the shared screen.
             let _ = SetWindowDisplayAffinity(window, WDA_EXCLUDEFROMCAPTURE);
             let _ = EnableWindow(stop, false);
+            let _ = EnableWindow(mute, false);
             let _ = ShowWindow(window, SW_SHOW);
             let _ = SetFocus(Some(prompt));
             Ok(Self {
@@ -246,18 +261,23 @@ impl Controls {
                 act,
                 stop,
                 live,
+                mute,
                 output,
             })
         }
     }
 
-    fn set_busy(&self, busy: bool) {
+    fn set_busy(&self, busy: bool, live: bool) {
         // SAFETY: these controls belong to this thread.
         unsafe {
-            let _ = EnableWindow(self.run, !busy);
+            let _ = EnableWindow(self.run, !busy || live);
             let _ = EnableWindow(self.act, !busy);
             let _ = EnableWindow(self.live, !busy);
             let _ = EnableWindow(self.stop, busy);
+            let _ = EnableWindow(self.target, !busy);
+            let _ = EnableWindow(self.mute, live);
+            let _ = SetWindowTextW(self.run, if live { w!("Send text") } else { w!("Preview") });
+            let _ = SetWindowTextW(self.mute, w!("Mute mic"));
         }
     }
 
@@ -317,7 +337,7 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRES
     // IDs. The event loop handles them after the callback returns.
     unsafe {
         match msg {
-            WM_COMMAND if matches!(wp.0, RUN | ACT | LIVE | STOP) => {
+            WM_COMMAND if matches!(wp.0, RUN | ACT | LIVE | STOP | MUTE) => {
                 let _ = PostMessageW(Some(hwnd), ACTION, wp, LPARAM(0));
                 LRESULT(0)
             }
@@ -343,7 +363,7 @@ fn run() -> windows::core::Result<()> {
             let _ = updates.send(Update::Done(Err(e)));
         }
     });
-    let mut current: Option<Arc<AtomicBool>> = None;
+    let mut current: Option<ActiveRun> = None;
     let mut closing = false;
 
     // SAFETY: UI operations stay on the owning thread. The worker sends
@@ -377,11 +397,34 @@ fn run() -> windows::core::Result<()> {
                     }
                     (ACTION, STOP | CLOSE) => {
                         closing |= msg.wParam.0 == CLOSE;
-                        if let Some(flag) = &current {
-                            flag.store(true, Ordering::Release);
+                        if let Some(active) = &current {
+                            active.cancelled.store(true, Ordering::Release);
                             ui.append("Stopping…");
                         } else if closing {
                             break;
+                        }
+                        continue;
+                    }
+                    (ACTION, RUN | MUTE) if current.is_some() => {
+                        if let Some(active) = current.as_ref()
+                            && !active.cancelled.load(Ordering::Acquire)
+                            && let Some(voice) = &active.voice
+                        {
+                            if msg.wParam.0 == MUTE {
+                                let muted = !voice.muted.fetch_xor(true, Ordering::AcqRel);
+                                let _ = SetWindowTextW(ui.mute, if muted { w!("Unmute mic") } else { w!("Mute mic") });
+                            } else {
+                                let prompt = read(ui.prompt);
+                                let text = prompt.trim();
+                                if !text.is_empty() {
+                                    if voice.prompts.try_send(text.into()).is_ok() {
+                                        let _ = SetWindowTextW(ui.prompt, w!(""));
+                                        ui.append(&format!("You (typed): {text}"));
+                                    } else {
+                                        ui.append("Couldn't queue the follow-up. Try again in a moment.");
+                                    }
+                                }
+                            }
                         }
                         continue;
                     }
@@ -390,16 +433,29 @@ fn run() -> windows::core::Result<()> {
                         match ui.request(action) {
                             Ok(args) => {
                                 let cancelled = Arc::new(AtomicBool::new(false));
+                                let (live, voice) = if action == LIVE {
+                                    let (sender, prompts) = sync_channel(4);
+                                    let muted = Arc::new(AtomicBool::new(false));
+                                    (
+                                        Some(LiveVoice {
+                                            prompts,
+                                            muted: muted.clone(),
+                                        }),
+                                        Some(VoiceControls { prompts: sender, muted }),
+                                    )
+                                } else {
+                                    (None, None)
+                                };
                                 if requests
                                     .send(Request {
                                         args,
-                                        live: action == LIVE,
+                                        live,
                                         cancelled: cancelled.clone(),
                                     })
                                     .is_ok()
                                 {
-                                    current = Some(cancelled);
-                                    ui.set_busy(true);
+                                    current = Some(ActiveRun { cancelled, voice });
+                                    ui.set_busy(true, action == LIVE);
                                     ui.append(if action == LIVE {
                                         "Connecting Live voice…"
                                     } else {
@@ -419,7 +475,9 @@ fn run() -> windows::core::Result<()> {
                                 Update::Line(line) => ui.append(&line),
                                 Update::Consent(text, reply) => {
                                     let text = wide(&text);
-                                    let yes = current.as_ref().is_some_and(|flag| !flag.load(Ordering::Acquire))
+                                    let yes = current
+                                        .as_ref()
+                                        .is_some_and(|active| !active.cancelled.load(Ordering::Acquire))
                                         && MessageBoxW(
                                             Some(ui.window),
                                             PCWSTR(text.as_ptr()),
@@ -430,7 +488,7 @@ fn run() -> windows::core::Result<()> {
                                 }
                                 Update::Done(result) => {
                                     current = None;
-                                    ui.set_busy(false);
+                                    ui.set_busy(false, false);
                                     if let Err(e) = result {
                                         ui.append(&e);
                                     }
@@ -455,8 +513,8 @@ fn run() -> windows::core::Result<()> {
         }
         let _ = DestroyWindow(ui.window);
     }
-    if let Some(flag) = current {
-        flag.store(true, Ordering::Release);
+    if let Some(active) = current {
+        active.cancelled.store(true, Ordering::Release);
     }
     // Drop queued prompts before joining: the worker may be waiting for an answer.
     drop(messages);

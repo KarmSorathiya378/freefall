@@ -181,6 +181,7 @@ fn live_voice_acts_after_speech_without_submitting_text() {
                 Ok(Some(pcm.repeat(480)))
             })
         },
+        || None,
         |line| println!("{line}"),
     )
     .unwrap();

@@ -24,6 +24,7 @@ pub fn run<A>(
     backends: Backends,
     mut hooks: RunHooks,
     microphone: impl FnOnce() -> Result<A, String>,
+    next_prompt: impl FnMut() -> Option<String>,
     mut output: impl FnMut(String),
 ) -> Result<(), String>
 where
@@ -63,7 +64,7 @@ where
     names.dedup();
     gate.live().check(&names, &mut output)?;
 
-    run_session(&mut client, microphone, &mut output)?;
+    run_session(&mut client, microphone, next_prompt, &mut output)?;
     output("Live voice ended.".into());
     Ok(())
 }
@@ -79,6 +80,7 @@ fn capture<T: Transport>(client: &mut Client<T>) -> Result<(), String> {
 fn run_session<T: Transport, A: FnMut() -> Result<Option<Vec<u8>>, String>>(
     client: &mut Client<T>,
     microphone: impl FnOnce() -> Result<A, String>,
+    mut next_prompt: impl FnMut() -> Option<String>,
     mut output: impl FnMut(String),
 ) -> Result<(), String> {
     client.poll_user()?;
@@ -127,6 +129,11 @@ fn run_session<T: Transport, A: FnMut() -> Result<Option<Vec<u8>>, String>>(
         client.poll_user()?;
         if client.stopped() {
             return Ok(());
+        }
+        // Text uses the brain's normal typed planner on this same session.
+        // Some realtime audio models cannot accept a text turn directly.
+        if let Some(text) = next_prompt() {
+            client.send_text(&text)?;
         }
         // A bounded burst lets the capture device catch up after an image
         // read without delaying an incoming stop or action.
@@ -214,6 +221,7 @@ mod tests {
                     Ok(Some(vec![1, 0, 2, 0]))
                 })
             },
+            || None,
             |line| lines.push(line),
         )
         .unwrap();
@@ -260,9 +268,54 @@ mod tests {
                 opened = true;
                 Ok(|| Ok(None))
             },
+            || None,
             |_| {},
         );
         assert!(!opened, "the microphone opened without a ready provider");
         assert_eq!(result, Err("missing model key".into()));
+    }
+
+    #[test]
+    fn a_typed_follow_up_uses_the_current_session_with_no_audio() {
+        let (mut client, mut brain) = session();
+        brain
+            .send_text(encode(
+                ev::LIVE_STATE,
+                Some("s_1"),
+                0.0,
+                2,
+                &json!({"on": true, "audio_rate": 24000}),
+            ))
+            .unwrap();
+        let mut text = Some("use a smaller font".to_string());
+        run_session(
+            &mut client,
+            || Ok(|| Ok(None)),
+            || {
+                let follow_up = text.take();
+                brain
+                    .send_text(encode(ev::LIVE_STATE, Some("s_1"), 0.0, 3, &json!({"on": false})))
+                    .unwrap();
+                follow_up
+            },
+            |_| {},
+        )
+        .unwrap();
+        let mut sent = Vec::new();
+        while let Some(message) = brain.recv(Duration::ZERO).unwrap() {
+            match message {
+                Incoming::Text(raw) => {
+                    let event: Value = serde_json::from_str(&raw).unwrap();
+                    if event["type"] == ev::INPUT_TEXT_APPEND {
+                        sent.push(event);
+                    }
+                }
+                Incoming::Binary(packet) => assert_ne!(decode(&packet).unwrap().0, MediaKind::AudioIn),
+                Incoming::Closed => break,
+            }
+        }
+        assert_eq!(sent.len(), 1);
+        assert_eq!(sent[0]["session"], "s_1");
+        assert_eq!(sent[0]["data"]["text"], "use a smaller font");
     }
 }

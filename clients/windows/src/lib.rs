@@ -136,7 +136,13 @@ pub fn explain(error: String) -> String {
 #[cfg(windows)]
 fn real(a: &Args, owner_token: Option<String>, output: impl FnMut(String)) -> Result<(), String> {
     win::init()?;
-    run_with_consent(a, owner_token, Gate::terminal(a.yes), false, || false, output)
+    run_with_consent(a, owner_token, Gate::terminal(a.yes), None, || false, output)
+}
+
+#[cfg(windows)]
+struct LiveVoice {
+    prompts: std::sync::mpsc::Receiver<String>,
+    muted: std::sync::Arc<std::sync::atomic::AtomicBool>,
 }
 
 #[cfg(windows)]
@@ -144,7 +150,7 @@ fn run_with_consent(
     a: &Args,
     owner_token: Option<String>,
     consent: Gate,
-    live: bool,
+    live: Option<LiveVoice>,
     cancelled: impl Fn() -> bool + 'static,
     output: impl FnMut(String),
 ) -> Result<(), String> {
@@ -171,16 +177,34 @@ fn run_with_consent(
         consent: Some(consent.sharing(disclosure(a))),
         owner_token,
     };
-    if live {
+    if let Some(LiveVoice { prompts, muted }) = live {
+        use std::sync::atomic::Ordering;
+
         freefall_client_core::live::run(
             CLIENT_NAME,
             a,
             backends,
             hooks,
             || {
-                let mut microphone = win::mic::Microphone::start()?;
-                Ok(move || microphone.next_chunk())
+                let mut microphone = if muted.load(Ordering::Acquire) {
+                    None
+                } else {
+                    Some(win::mic::Microphone::start()?)
+                };
+                Ok(move || {
+                    if muted.load(Ordering::Acquire) {
+                        // Release the input device and discard pending chunks.
+                        microphone = None;
+                        return Ok(None);
+                    }
+                    if microphone.is_none() {
+                        microphone = Some(win::mic::Microphone::start()?);
+                    }
+                    let chunk = microphone.as_mut().expect("microphone opened").next_chunk()?;
+                    Ok(chunk.filter(|_| !muted.load(Ordering::Acquire)))
+                })
             },
+            || prompts.try_recv().ok(),
             output,
         )
     } else {
