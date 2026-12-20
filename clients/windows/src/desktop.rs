@@ -225,7 +225,7 @@ impl Controls {
             )?;
             // The system yellow border remains visible around the shared screen.
             let _ = SetWindowDisplayAffinity(window, WDA_EXCLUDEFROMCAPTURE);
-            EnableWindow(stop, false);
+            let _ = EnableWindow(stop, false);
             let _ = ShowWindow(window, SW_SHOW);
             let _ = SetFocus(Some(prompt));
             Ok(Self {
@@ -243,9 +243,9 @@ impl Controls {
     fn set_busy(&self, busy: bool) {
         // SAFETY: these controls belong to this thread.
         unsafe {
-            EnableWindow(self.run, !busy);
-            EnableWindow(self.act, !busy);
-            EnableWindow(self.stop, busy);
+            let _ = EnableWindow(self.run, !busy);
+            let _ = EnableWindow(self.act, !busy);
+            let _ = EnableWindow(self.stop, busy);
         }
     }
 
