@@ -28,6 +28,8 @@ def test_msi_uses_literal_checkout_paths(tmp_path, checkout):
     exe.parent.mkdir(parents=True)
     client = pe(["KERNEL32.dll"])  # a client the import check passes
     exe.write_bytes(client)
+    desktop = exe.with_name("freefall-desktop.exe")
+    desktop.write_bytes(client)
     stage = script.parent / "out/stage"
     stage.mkdir(parents=True)
     stale = stage / "stale.txt"
@@ -44,7 +46,7 @@ def test_msi_uses_literal_checkout_paths(tmp_path, checkout):
     function Invoke-WebRequest { throw 'stopped before download' }
     try {
         $script = Join-Path $env:CHECKOUT 'clients\windows\packaging\build-msi.ps1'
-        & $script -PythonUrl offline -PythonSha256 ('0' * 64)
+        & $script -PythonSha256 ('0' * 64)
     } catch {
         if ($_.Exception.Message -ne 'stopped before download') { throw }
         exit 0
@@ -60,3 +62,4 @@ def test_msi_uses_literal_checkout_paths(tmp_path, checkout):
     )
     assert not stale.exists()
     assert (stage / "bin" / exe.name).read_bytes() == client
+    assert (stage / "bin" / desktop.name).read_bytes() == client

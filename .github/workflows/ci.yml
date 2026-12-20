@@ -302,7 +302,7 @@ jobs:
           rustup default "$RUST_TOOLCHAIN"
       - name: Build the MSI
         shell: pwsh
-        run: clients/windows/packaging/build-msi.ps1 -HostPython python
+        run: clients/windows/packaging/build-msi.ps1 -HostPython python -Version 0.3.1
       - name: Install, check and remove the MSI
         shell: pwsh
         run: |

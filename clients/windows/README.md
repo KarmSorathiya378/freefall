@@ -47,7 +47,7 @@ To build the Windows x64 installer with Python 3.13 and the repository's pinned
 Rust toolchain:
 
 ```powershell
-pwsh clients/windows/packaging/build-msi.ps1 -HostPython python
+pwsh clients/windows/packaging/build-msi.ps1 -HostPython python -Version 0.3.1
 ```
 
 The MSI is written to `clients/windows/packaging/out/`.
