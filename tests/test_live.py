@@ -52,8 +52,11 @@ def jpeg(w=1280, h=831):
     return b.getvalue()
 
 
-def test_match_ax_targets_and_ordinals():
-    get = lambda t: (match_ax(t, FIXTURE) or ({},))[0].get("id")  # noqa: E731
+@pytest.mark.parametrize("normalized", [False, True])
+def test_match_ax_targets_and_ordinals(normalized):
+    roles = {"AXStaticText": "text", "AXTextField": "field", "AXButton": "button"}
+    candidates = [dict(c, role=roles[c["role"]]) for c in FIXTURE] if normalized else FIXTURE
+    get = lambda t: (match_ax(t, candidates) or ({},))[0].get("id")  # noqa: E731
     assert get("search field") == "search-field"
     assert get("the Search button") == "search-button"
     assert get("second result") == "result-2"
