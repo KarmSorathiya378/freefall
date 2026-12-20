@@ -32,6 +32,8 @@ pub mod winlist;
 pub mod win;
 
 #[cfg(windows)]
+mod browser;
+#[cfg(windows)]
 pub mod desktop;
 
 use freefall_client_core::consent::Gate;
@@ -136,7 +138,7 @@ pub fn explain(error: String) -> String {
 #[cfg(windows)]
 fn real(a: &Args, owner_token: Option<String>, output: impl FnMut(String)) -> Result<(), String> {
     win::init()?;
-    run_with_consent(a, owner_token, Gate::terminal(a.yes), None, || false, output)
+    run_with_consent(a, owner_token, Gate::terminal(a.yes), None, || false, output, |_| {})
 }
 
 #[cfg(windows)]
@@ -152,7 +154,8 @@ fn run_with_consent(
     consent: Gate,
     live: Option<LiveVoice>,
     cancelled: impl Fn() -> bool + 'static,
-    output: impl FnMut(String),
+    mut output: impl FnMut(String),
+    mut preview: impl FnMut(Option<String>),
 ) -> Result<(), String> {
     use freefall_client_core::safety::{UserEvent, UserEventKind};
 
@@ -178,6 +181,7 @@ fn run_with_consent(
         owner_token,
     };
     if let Some(LiveVoice { prompts, muted }) = live {
+        use freefall_client_core::live::LiveOutput;
         use std::sync::atomic::Ordering;
 
         freefall_client_core::live::run(
@@ -205,7 +209,10 @@ fn run_with_consent(
                 })
             },
             || prompts.try_recv().ok(),
-            output,
+            |update| match update {
+                LiveOutput::Line(line) => output(line),
+                LiveOutput::TranscriptPreview(text) => preview(text),
+            },
         )
     } else {
         runner::run_with_output(CLIENT_NAME, a, backends, hooks, output)

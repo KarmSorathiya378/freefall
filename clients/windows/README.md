@@ -11,6 +11,12 @@ the bundled brain once and keeps it warm until you close Freefall.
    appear in Activity as they arrive. Select **Stop** or press **Esc** twice
    to cancel. **Ctrl+Alt+Space** brings the window forward while it is open.
 
+With the target field blank, type or dictate **open YouTube** or **open LinkedIn**
+and press **Enter** or select **Open website**. For other names, say **search the
+web for** followed by what you are looking for, then select **Search web** or
+press **Enter**. Windows opens the site or DuckDuckGo results in your default
+browser. These shortcuts send no task or screen data to the Freefall brain.
+
 ### Live voice
 
 Choose **Live voice**, review the microphone and screen-sharing prompt, and

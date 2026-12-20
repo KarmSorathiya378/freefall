@@ -9,11 +9,13 @@
 //! system's own live indicator, next to the client's disclosure line.
 
 use std::collections::HashMap;
+use std::sync::mpsc::{Receiver, sync_channel};
 use std::time::{Duration, Instant};
 
 use freefall_client_core::backend::{Capture, Frame};
 use freefall_client_core::privacy::{CapturePlan, TargetBinding, WindowInfo};
 use freefall_client_core::protocol::DisplayInfo;
+use windows::Foundation::TypedEventHandler;
 use windows::Graphics::Capture::{Direct3D11CaptureFramePool, GraphicsCaptureItem, GraphicsCaptureSession};
 use windows::Graphics::DirectX::Direct3D11::IDirect3DDevice;
 use windows::Graphics::DirectX::DirectXPixelFormat;
@@ -50,6 +52,7 @@ struct D3d {
     winrt: IDirect3DDevice,
     context: ID3D11DeviceContext,
     device: ID3D11Device,
+    staging: Option<(D3D11_TEXTURE2D_DESC, ID3D11Texture2D)>,
 }
 
 impl D3d {
@@ -84,10 +87,15 @@ impl D3d {
         let winrt: IDirect3DDevice = unsafe { CreateDirect3D11DeviceFromDXGIDevice(&dxgi) }
             .and_then(|i| i.cast())
             .map_err(err("WinRT device"))?;
-        Ok(D3d { device, context, winrt })
+        Ok(D3d {
+            device,
+            context,
+            winrt,
+            staging: None,
+        })
     }
 
-    fn read(&self, texture: &ID3D11Texture2D, size: SizeInt32) -> Result<Bgra, String> {
+    fn read(&mut self, texture: &ID3D11Texture2D, size: SizeInt32) -> Result<Bgra, String> {
         let mut desc = D3D11_TEXTURE2D_DESC::default();
         // SAFETY: valid out pointer; the staging texture is created, copied,
         // mapped and unmapped on this thread, and read only while mapped.
@@ -97,15 +105,18 @@ impl D3d {
             desc.BindFlags = 0;
             desc.CPUAccessFlags = D3D11_CPU_ACCESS_READ.0 as u32;
             desc.MiscFlags = 0;
-            let mut staging: Option<ID3D11Texture2D> = None;
-            self.device
-                .CreateTexture2D(&desc, None, Some(&mut staging))
-                .map_err(err("staging texture"))?;
-            let staging = staging.ok_or("capture: no staging texture")?;
-            self.context.CopyResource(&staging, texture);
+            if self.staging.as_ref().is_none_or(|(current, _)| *current != desc) {
+                let mut staging = None;
+                self.device
+                    .CreateTexture2D(&desc, None, Some(&mut staging))
+                    .map_err(err("staging texture"))?;
+                self.staging = Some((desc, staging.ok_or("capture: no staging texture")?));
+            }
+            let (_, staging) = self.staging.as_ref().expect("staging texture allocated");
+            self.context.CopyResource(staging, texture);
             let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
             self.context
-                .Map(&staging, 0, D3D11_MAP_READ, 0, Some(&mut mapped))
+                .Map(staging, 0, D3D11_MAP_READ, 0, Some(&mut mapped))
                 .map_err(err("map"))?;
             let w = (size.Width.max(1) as u32).min(desc.Width);
             let h = (size.Height.max(1) as u32).min(desc.Height);
@@ -120,7 +131,7 @@ impl D3d {
                 let bytes = std::slice::from_raw_parts(mapped.pData as *const u8, len);
                 Bgra::from_rows(w, h, pitch, bytes)
             };
-            self.context.Unmap(&staging, 0);
+            self.context.Unmap(staging, 0);
             img
         }
     }
@@ -134,6 +145,8 @@ struct Stream {
     _item: GraphicsCaptureItem,
     size: SizeInt32,
     last: Option<Bgra>,
+    full_screen_jpeg: Option<([f64; 4], Frame)>,
+    first_frame: Option<(i64, Receiver<()>)>,
 }
 
 impl Stream {
@@ -142,6 +155,13 @@ impl Stream {
         let pool =
             Direct3D11CaptureFramePool::CreateFreeThreaded(&d3d.winrt, FORMAT, 2, size).map_err(err("frame pool"))?;
         let session = pool.CreateCaptureSession(&item).map_err(err("session"))?;
+        let (notify, ready) = sync_channel(1);
+        let token = pool
+            .FrameArrived(&TypedEventHandler::new(move |_, _| {
+                let _ = notify.try_send(());
+                Ok(())
+            }))
+            .map_err(err("first frame event"))?;
         session.StartCapture().map_err(err("start"))?;
         Ok(Stream {
             pool,
@@ -149,13 +169,15 @@ impl Stream {
             _item: item,
             size,
             last: None,
+            full_screen_jpeg: None,
+            first_frame: Some((token, ready)),
         })
     }
 
     /// The newest frame: drain what Windows queued, keep the last, read it
     /// back. Waits for the first frame; later, an unchanged screen reuses the
     /// previous one.
-    fn latest(&mut self, d3d: &D3d) -> Result<&Bgra, String> {
+    fn latest(&mut self, d3d: &mut D3d) -> Result<&Bgra, String> {
         let deadline = Instant::now()
             + if self.last.is_none() {
                 FIRST_FRAME_WAIT
@@ -177,6 +199,7 @@ impl Stream {
                     // the last frame, as for an unchanged screen.
                     let _ = f.Close();
                 } else {
+                    self.full_screen_jpeg = None;
                     // Release the texture and its surface before returning the
                     // frame buffer to Windows, including on readback failure.
                     let img = (|| {
@@ -198,10 +221,19 @@ impl Stream {
                     self.last = Some(img?);
                 }
             }
-            if self.last.is_some() || Instant::now() >= deadline {
+            if self.last.is_some() {
+                if let Some((token, _)) = self.first_frame.take() {
+                    let _ = self.pool.RemoveFrameArrived(token);
+                }
                 break;
             }
-            std::thread::sleep(Duration::from_millis(10));
+            let Some((_, ready)) = &self.first_frame else { break };
+            let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
+                break;
+            };
+            if ready.recv_timeout(remaining).is_err() {
+                break;
+            }
         }
         self.last
             .as_ref()
@@ -310,8 +342,7 @@ impl WinCapture {
         self.monitors = fresh;
     }
 
-    fn monitor_stream(&mut self, display: u32) -> Result<(&Bgra, [i32; 4]), String> {
-        self.refresh_layout();
+    fn grab_monitor(&mut self, display: u32, region: [f64; 4]) -> Result<Frame, String> {
         let m = *self
             .monitors
             .get(display.wrapping_sub(1) as usize)
@@ -323,9 +354,18 @@ impl WinCapture {
                 unsafe { Self::interop()?.CreateForMonitor(m.handle) }.map_err(err("monitor item"))?;
             self.streams.insert(key, Stream::open(&self.d3d, item)?);
         }
-        let d3d = &self.d3d;
-        let img = self.streams.get_mut(&key).unwrap().latest(d3d)?;
-        Ok((img, m.rect))
+        let stream = self.streams.get_mut(&key).unwrap();
+        stream.latest(&mut self.d3d)?;
+        if let Some((last_region, frame)) = &stream.full_screen_jpeg
+            && *last_region == region
+        {
+            return Ok(frame.clone());
+        }
+        let img = stream.last.as_ref().expect("monitor frame received");
+        let img = frame::crop(img, [m.rect[0] as f64, m.rect[1] as f64], region)?;
+        let frame = Self::encode(&self.jpeg, img, None)?;
+        stream.full_screen_jpeg = Some((region, frame.clone()));
+        Ok(frame)
     }
 
     fn window_image(&mut self, hwnd: isize) -> Result<&Bgra, String> {
@@ -335,14 +375,13 @@ impl WinCapture {
                 unsafe { Self::interop()?.CreateForWindow(probe::hwnd(hwnd)) }.map_err(err("window item"))?;
             self.streams.insert(hwnd, Stream::open(&self.d3d, item)?);
         }
-        let d3d = &self.d3d;
-        self.streams.get_mut(&hwnd).unwrap().latest(d3d)
+        self.streams.get_mut(&hwnd).unwrap().latest(&mut self.d3d)
     }
 
-    fn encode(&self, img: Bgra, owner: Option<TargetBinding>) -> Result<Frame, String> {
+    fn encode(jpeg: &Jpeg, img: Bgra, owner: Option<TargetBinding>) -> Result<Frame, String> {
         let img = frame::fit(img, frame::MAX_EDGE);
         Ok(Frame {
-            jpeg: self.jpeg.encode(&img)?,
+            jpeg: jpeg.encode(&img)?,
             width: img.width,
             height: img.height,
             owner,
@@ -397,9 +436,7 @@ impl Capture for WinCapture {
     fn grab(&mut self, display: u32, plan: &CapturePlan) -> Result<Frame, String> {
         let Some(keep) = &plan.keep else {
             // Full screen: the monitor, cropped to the plan's region.
-            let (img, rect) = self.monitor_stream(display)?;
-            let img = frame::crop(img, [rect[0] as f64, rect[1] as f64], plan.region)?;
-            return self.encode(img, None);
+            return self.grab_monitor(display, plan.region);
         };
         // Private mode: only the bound instance's own windows, each from its
         // own capture item. Anything missing fails closed.
@@ -450,6 +487,6 @@ impl Capture for WinCapture {
             })
             .collect();
         let img = frame::composite(plan.region, &layers);
-        self.encode(img, Some(target))
+        Self::encode(&self.jpeg, img, Some(target))
     }
 }

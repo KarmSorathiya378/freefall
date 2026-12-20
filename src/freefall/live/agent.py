@@ -385,6 +385,7 @@ class LiveAgent:
         crops of small changes for backends that bill each image separately."""
         ring = self.s.ring
         last_seq, last_sent, prev = 0, -1e9, None
+        last_jpeg = None
         while True:
             f = await ring.wait_for(lambda f, after=last_seq: f.seq > after, timeout=5)
             if f is None:
@@ -401,7 +402,7 @@ class LiveAgent:
                 await asyncio.sleep(min(wait, 0.1))
             f = ring.newest()
             last_seq = f.seq
-            if self.frame_held(f):
+            if self.frame_held(f) or f.jpeg == last_jpeg:
                 self.metrics.frames_skipped += 1
                 continue
             try:
@@ -421,6 +422,7 @@ class LiveAgent:
                 self.metrics.frames_sent += 1
                 last_sent = time.monotonic()
                 prev = img
+                last_jpeg = f.jpeg
 
     def _crop(self, f: Frame, img: Image.Image, box) -> tuple[Frame, str]:
         x0, y0, x1, y1 = box

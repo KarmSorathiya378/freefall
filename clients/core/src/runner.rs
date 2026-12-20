@@ -354,9 +354,16 @@ fn wait_for_task<T: Transport>(
     mut elapsed: impl FnMut() -> Duration,
     mut output: impl FnMut(String),
 ) -> Result<(), String> {
-    let mut last_frame = Duration::ZERO;
+    let idle_interval = Duration::from_secs(1);
+    // Allow the app to paint, then give slower redraws two more chances
+    // before dropping back to the idle rate.
+    let followups = [50, 100, 200].map(Duration::from_millis);
+    let mut next_frame = idle_interval;
+    let mut followup = followups.len();
+    let mut last_label = None;
     loop {
-        let remaining = budget.saturating_sub(elapsed());
+        let now = elapsed();
+        let remaining = budget.saturating_sub(now);
         if remaining.is_zero() {
             break;
         }
@@ -364,12 +371,19 @@ fn wait_for_task<T: Transport>(
         if c.stopped() {
             return Ok(());
         }
-        let event = c.pump(remaining.min(Duration::from_millis(100)))?;
+        let event = c.pump(
+            remaining
+                .min(next_frame.saturating_sub(now))
+                .min(Duration::from_millis(25)),
+        )?;
         if c.stopped() {
             return Ok(()); // Esc twice while a batch ran
         }
         match event {
             Some(BrainEvent::Say(reply)) => output(format!("say: {}", reply.text)),
+            Some(BrainEvent::Label(label)) if c.cfg.platform.as_deref() == Some("windows") => {
+                report_status(label, &mut last_label, &mut output);
+            }
             Some(BrainEvent::TaskUpdated(t)) => match t.state.as_str() {
                 "done" => return Ok(()),
                 "stopped" => return Err("task stopped".into()),
@@ -386,12 +400,30 @@ fn wait_for_task<T: Transport>(
         if now >= budget {
             break;
         }
-        if now.saturating_sub(last_frame) >= Duration::from_secs(1) {
+        if c.take_screen_update() {
+            next_frame = next_frame.min(now.saturating_add(followups[0]));
+            followup = 1;
+        }
+        if now >= next_frame {
             c.capture_once()?;
-            last_frame = elapsed();
+            let interval = followups.get(followup).copied().unwrap_or(idle_interval);
+            followup = (followup + 1).min(followups.len());
+            next_frame = elapsed().saturating_add(interval);
         }
     }
     Err(TASK_TIMEOUT.into())
+}
+
+pub(crate) fn report_status(
+    label: crate::protocol::LabelUpdated,
+    last: &mut Option<crate::protocol::LabelUpdated>,
+    output: &mut impl FnMut(String),
+) {
+    if last.as_ref() != Some(&label) {
+        let detail = label.detail.as_deref().filter(|detail| !detail.is_empty());
+        output(detail.map_or_else(|| label.label.clone(), |detail| format!("{} ({detail})", label.label)));
+        *last = Some(label);
+    }
 }
 
 #[cfg(test)]
@@ -772,6 +804,74 @@ mod tests {
         check(&["stopped"], 2, Err("task stopped".into()), 1);
         check(&["active"], 1, Err(TASK_TIMEOUT.into()), 1);
         check(&["active", "done"], 2, Ok(()), 2);
+    }
+
+    #[test]
+    fn background_input_gets_early_frames_but_refused_input_keeps_the_idle_rate() {
+        use crate::protocol::{encode, ev};
+        use crate::transport::{Incoming, MemTransport, mem_pair};
+        use serde_json::json;
+        use std::cell::{Cell, RefCell};
+
+        struct TimedTransport<'a> {
+            pipe: MemTransport,
+            elapsed: &'a Cell<Duration>,
+            frames: &'a RefCell<Vec<u128>>,
+        }
+
+        impl Transport for TimedTransport<'_> {
+            fn send_text(&mut self, text: String) -> Result<(), String> {
+                self.pipe.send_text(text)
+            }
+
+            fn send_binary(&mut self, bytes: Vec<u8>) -> Result<(), String> {
+                self.frames.borrow_mut().push(self.elapsed.get().as_millis());
+                self.pipe.send_binary(bytes)
+            }
+
+            fn recv(&mut self, timeout: Duration) -> Result<Option<Incoming>, String> {
+                let event = self.pipe.recv(Duration::ZERO)?;
+                if event.is_none() {
+                    self.elapsed.set(self.elapsed.get() + timeout);
+                }
+                Ok(event)
+            }
+        }
+
+        for (frame_seq, expected) in [(1, &[0, 50, 150, 350, 1350][..]), (2, &[0, 1000][..])] {
+            let (pipe, mut brain) = mem_pair();
+            let elapsed = Cell::new(Duration::ZERO);
+            let frames = RefCell::new(Vec::new());
+            let transport = TimedTransport {
+                pipe,
+                elapsed: &elapsed,
+                frames: &frames,
+            };
+            let (backends, _) = fakes::backends(Some(FAKE_TARGET));
+            let mut cfg = ClientConfig::new("freefall-windows");
+            cfg.mode = Mode::Background;
+            cfg.scope = CaptureScope::Private {
+                display: 1,
+                binding: FAKE_TARGET,
+                name: "Fixture".into(),
+            };
+            let mut client = Client::new(cfg, transport, backends);
+            let created = json!({"session": "s_1", "brain": "test"});
+            brain
+                .send_text(encode(ev::SESSION_CREATED, Some("s_1"), 0.0, 1, &created))
+                .unwrap();
+            client.start(Duration::from_secs(1)).unwrap();
+            client.capture_once().unwrap();
+            let commands = json!({"cmds": [{"cmd_id": "c1", "line": "click 640 360", "frame_seq": frame_seq}]});
+            brain
+                .send_text(encode(ev::COMMANDS, Some("s_1"), 0.0, 2, &commands))
+                .unwrap();
+
+            let result = wait_for_task(&mut client, Duration::from_millis(1500), || elapsed.get(), |_| {});
+            assert_eq!(result, Err(TASK_TIMEOUT.into()));
+            assert_eq!(client.results[0].ok, frame_seq == 1);
+            assert_eq!(*frames.borrow(), expected);
+        }
     }
 
     #[test]

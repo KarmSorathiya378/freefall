@@ -2,13 +2,14 @@
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::mpsc::{Receiver, Sender, SyncSender, channel, sync_channel};
+use std::sync::mpsc::{Receiver, SendError, Sender, SyncSender, channel, sync_channel};
 
 use freefall_client_core::consent::{Gate, default_path};
 use freefall_client_core::protocol::DEFAULT_BRAIN_URL;
 use freefall_client_core::runner::{Args, parse_args};
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
 use windows::Win32::Graphics::Gdi::{COLOR_WINDOW, DEFAULT_GUI_FONT, GetStockObject, HBRUSH};
+use windows::Win32::System::Com::{COINIT_APARTMENTTHREADED, COINIT_DISABLE_OLE1DDE, CoInitializeEx, CoUninitialize};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::Controls::{EM_LIMITTEXT, EM_SCROLLCARET, EM_SETSEL};
 use windows::Win32::UI::HiDpi::{
@@ -17,20 +18,22 @@ use windows::Win32::UI::HiDpi::{
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     EnableWindow, MOD_ALT, MOD_CONTROL, MOD_NOREPEAT, RegisterHotKey, SetFocus, UnregisterHotKey, VK_RETURN, VK_SPACE,
 };
+use windows::Win32::UI::Shell::ShellExecuteW;
 use windows::Win32::UI::WindowsAndMessaging::{
-    BS_PUSHBUTTON, CW_USEDEFAULT, CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, ES_AUTOHSCROLL,
-    ES_AUTOVSCROLL, ES_MULTILINE, ES_READONLY, GetMessageW, GetWindowTextLengthW, GetWindowTextW, HMENU, IDC_ARROW,
-    IDYES, IsDialogMessageW, LoadCursorW, MB_DEFBUTTON2, MB_ICONERROR, MB_ICONQUESTION, MB_OK, MB_YESNO, MSG,
-    MessageBoxW, PostMessageW, PostQuitMessage, RegisterClassW, SW_RESTORE, SW_SHOW, SendMessageW, SetForegroundWindow,
-    SetTimer, SetWindowDisplayAffinity, SetWindowPos, SetWindowTextW, ShowWindow, TranslateMessage,
-    WDA_EXCLUDEFROMCAPTURE, WINDOW_EX_STYLE, WINDOW_STYLE, WM_APP, WM_CLOSE, WM_COMMAND, WM_DESTROY, WM_HOTKEY,
-    WM_KEYDOWN, WM_SETFONT, WM_TIMER, WNDCLASSW, WS_BORDER, WS_CAPTION, WS_CHILD, WS_GROUP, WS_MINIMIZEBOX, WS_SYSMENU,
-    WS_TABSTOP, WS_VISIBLE, WS_VSCROLL,
+    BS_PUSHBUTTON, CW_USEDEFAULT, CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, EN_CHANGE,
+    ES_AUTOHSCROLL, ES_AUTOVSCROLL, ES_MULTILINE, ES_READONLY, GetMessageW, GetWindowTextLengthW, GetWindowTextW,
+    HMENU, IDC_ARROW, IDYES, IsDialogMessageW, LoadCursorW, MB_DEFBUTTON2, MB_ICONERROR, MB_ICONQUESTION, MB_OK,
+    MB_YESNO, MSG, MessageBoxW, PostMessageW, PostQuitMessage, RegisterClassW, SW_RESTORE, SW_SHOW, SW_SHOWNORMAL,
+    SendMessageW, SetForegroundWindow, SetWindowDisplayAffinity, SetWindowPos, SetWindowTextW, ShowWindow,
+    TranslateMessage, WDA_EXCLUDEFROMCAPTURE, WINDOW_EX_STYLE, WINDOW_STYLE, WM_APP, WM_CLOSE, WM_COMMAND, WM_DESTROY,
+    WM_HOTKEY, WM_KEYDOWN, WM_SETFONT, WNDCLASSW, WS_BORDER, WS_CAPTION, WS_CHILD, WS_GROUP, WS_MINIMIZEBOX,
+    WS_SYSMENU, WS_TABSTOP, WS_VISIBLE, WS_VSCROLL,
 };
 use windows::core::{PCWSTR, w};
 
 use crate::LiveVoice;
 use crate::brain::{self, Ensured};
+use crate::browser::{self, Request as BrowserRequest};
 
 const RUN: usize = 101;
 const ACT: usize = 102;
@@ -38,8 +41,11 @@ const STOP: usize = 103;
 const CLOSE: usize = 104;
 const LIVE: usize = 105;
 const MUTE: usize = 106;
+const PROMPT: usize = 107;
+const TARGET: usize = 108;
+const INPUT_CHANGED: usize = 109;
 const ACTION: u32 = WM_APP + 1;
-const TIMER: usize = 1;
+const WORKER_UPDATE: u32 = WM_APP + 2;
 
 struct Request {
     args: Args,
@@ -59,11 +65,28 @@ struct VoiceControls {
 
 enum Update {
     Line(String),
+    TranscriptPreview(Option<String>),
     Consent(String, std::sync::mpsc::SyncSender<bool>),
     Done(Result<(), String>),
 }
 
-fn worker(requests: Receiver<Request>, updates: Sender<Update>) -> Result<(), String> {
+#[derive(Clone)]
+struct Updates {
+    channel: Sender<Update>,
+    window: usize,
+}
+
+impl Updates {
+    fn send(&self, update: Update) -> Result<(), SendError<Update>> {
+        self.channel.send(update)?;
+        // The window outlives the worker. Post only a wakeup; the channel
+        // owns the update and the UI thread reads it.
+        let _ = unsafe { PostMessageW(Some(HWND(self.window as *mut _)), WORKER_UPDATE, WPARAM(0), LPARAM(0)) };
+        Ok(())
+    }
+}
+
+fn worker(requests: Receiver<Request>, updates: Updates) -> Result<(), String> {
     crate::win::init()?;
     let exe = std::env::current_exe().map_err(|e| format!("cannot locate Freefall: {e}"))?;
     let mut ready = brain::ensure(DEFAULT_BRAIN_URL, &exe, brain::START_WAIT).ok();
@@ -116,6 +139,9 @@ fn worker(requests: Receiver<Request>, updates: Sender<Update>) -> Result<(), St
                 |line| {
                     let _ = updates.send(Update::Line(line));
                 },
+                |text| {
+                    let _ = updates.send(Update::TranscriptPreview(text));
+                },
             )
         })();
         let result = match ready.as_mut().and_then(|b| b.started.as_mut()).and_then(|b| b.exited()) {
@@ -143,6 +169,7 @@ struct Controls {
     stop: HWND,
     live: HWND,
     mute: HWND,
+    transcript: HWND,
     output: HWND,
 }
 
@@ -220,7 +247,7 @@ impl Controls {
                 0,
                 [18, 16, 490, 20],
             )?;
-            let prompt = child(w!("EDIT"), w!(""), input, 0, [18, 38, 510, 27])?;
+            let prompt = child(w!("EDIT"), w!(""), input, PROMPT, [18, 38, 510, 27])?;
             SendMessageW(prompt, EM_LIMITTEXT, Some(WPARAM(4096)), None);
             child(
                 w!("STATIC"),
@@ -229,14 +256,21 @@ impl Controls {
                 0,
                 [18, 79, 510, 20],
             )?;
-            let target = child(w!("EDIT"), w!(""), input, 0, [18, 101, 510, 26])?;
+            let target = child(w!("EDIT"), w!(""), input, TARGET, [18, 101, 510, 26])?;
             SendMessageW(target, EM_LIMITTEXT, Some(WPARAM(260)), None);
             let run = child(w!("BUTTON"), w!("Preview"), button, RUN, [18, 143, 112, 32])?;
             let act = child(w!("BUTTON"), w!("Act in app"), button, ACT, [140, 143, 112, 32])?;
             let live = child(w!("BUTTON"), w!("Live voice"), button, LIVE, [262, 143, 112, 32])?;
             let stop = child(w!("BUTTON"), w!("Stop"), button, STOP, [384, 143, 58, 32])?;
             let mute = child(w!("BUTTON"), w!("Mute mic"), button, MUTE, [452, 143, 76, 32])?;
-            child(w!("STATIC"), w!("Activity"), label, 0, [18, 191, 510, 20])?;
+            child(w!("STATIC"), w!("Activity"), label, 0, [18, 191, 70, 20])?;
+            let transcript = child(
+                w!("EDIT"),
+                w!(""),
+                WINDOW_STYLE((ES_READONLY | ES_AUTOHSCROLL) as u32),
+                0,
+                [92, 191, 436, 20],
+            )?;
             let output = child(
                 w!("EDIT"),
                 w!("Ready"),
@@ -262,6 +296,7 @@ impl Controls {
                 stop,
                 live,
                 mute,
+                transcript,
                 output,
             })
         }
@@ -284,6 +319,53 @@ impl Controls {
     fn clear(&self) {
         // SAFETY: these controls belong to this thread.
         let _ = unsafe { SetWindowTextW(self.output, w!("")) };
+    }
+
+    fn browser_request<'a>(&self, text: &'a str) -> Option<BrowserRequest<'a>> {
+        if !read(self.target).trim().is_empty() {
+            return None;
+        }
+        browser::request(text)
+    }
+
+    fn update_ready_action(&self) {
+        let label = match self.browser_request(&read(self.prompt)) {
+            Some(BrowserRequest::Site(_)) => w!("Open website"),
+            Some(BrowserRequest::Search(_)) => w!("Search web"),
+            None => w!("Preview"),
+        };
+        // SAFETY: this button belongs to the UI thread.
+        let _ = unsafe { SetWindowTextW(self.run, label) };
+    }
+
+    fn open_browser(&self, request: BrowserRequest<'_>) {
+        let url = wide(&request.url());
+        // SAFETY: the UI thread supplies a valid owner and a known HTTPS URL
+        // for the duration of the Shell call. Balance COM on success.
+        let result = unsafe {
+            CoInitializeEx(None, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE)
+                .ok()
+                .map(|()| {
+                    let result = ShellExecuteW(
+                        Some(self.window),
+                        w!("open"),
+                        PCWSTR(url.as_ptr()),
+                        None,
+                        None,
+                        SW_SHOWNORMAL,
+                    );
+                    CoUninitialize();
+                    result.0 as isize
+                })
+        };
+        match result {
+            Ok(code) if code > 32 => self.append(match request {
+                BrowserRequest::Site(_) => "Website sent to your default browser.",
+                BrowserRequest::Search(_) => "DuckDuckGo search sent to your default browser.",
+            }),
+            Ok(code) => self.append(&format!("Windows couldn't open your default browser (code {code}).")),
+            Err(e) => self.append(&format!("Windows couldn't start the browser: {e}")),
+        }
     }
 
     fn append(&self, line: &str) {
@@ -341,6 +423,10 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRES
                 let _ = PostMessageW(Some(hwnd), ACTION, wp, LPARAM(0));
                 LRESULT(0)
             }
+            WM_COMMAND if matches!(wp.0 & 0xffff, PROMPT | TARGET) && wp.0 >> 16 == EN_CHANGE as usize => {
+                let _ = PostMessageW(Some(hwnd), ACTION, WPARAM(INPUT_CHANGED), LPARAM(0));
+                LRESULT(0)
+            }
             WM_CLOSE => {
                 let _ = PostMessageW(Some(hwnd), ACTION, WPARAM(CLOSE), LPARAM(0));
                 LRESULT(0)
@@ -358,6 +444,10 @@ fn run() -> windows::core::Result<()> {
     let ui = Controls::create()?;
     let (requests, next) = channel();
     let (updates, messages) = channel();
+    let updates = Updates {
+        channel: updates,
+        window: ui.window.0 as usize,
+    };
     let worker = std::thread::spawn(move || {
         if let Err(e) = worker(next, updates.clone()) {
             let _ = updates.send(Update::Done(Err(e)));
@@ -377,9 +467,6 @@ fn run() -> windows::core::Result<()> {
         );
         if hotkey.is_ok() {
             ui.append("Ctrl+Alt+Space opens Freefall. Press Esc twice or select Stop to cancel a task.");
-        }
-        if SetTimer(Some(ui.window), TIMER, 20, None) == 0 {
-            return Err(windows::core::Error::from_thread());
         }
         let mut msg = MSG::default();
         while GetMessageW(&mut msg, None, 0, 0).0 > 0 {
@@ -428,8 +515,20 @@ fn run() -> windows::core::Result<()> {
                         }
                         continue;
                     }
+                    (ACTION, INPUT_CHANGED) => {
+                        if current.is_none() {
+                            ui.update_ready_action();
+                        }
+                        continue;
+                    }
                     (ACTION, action @ (RUN | ACT | LIVE)) if current.is_none() => {
                         ui.clear();
+                        if action == RUN
+                            && let Some(request) = ui.browser_request(&read(ui.prompt))
+                        {
+                            ui.open_browser(request);
+                            continue;
+                        }
                         match ui.request(action) {
                             Ok(args) => {
                                 let cancelled = Arc::new(AtomicBool::new(false));
@@ -469,10 +568,14 @@ fn run() -> windows::core::Result<()> {
                         }
                         continue;
                     }
-                    (WM_TIMER, TIMER) => {
+                    (WORKER_UPDATE, _) => {
                         while let Ok(update) = messages.try_recv() {
                             match update {
                                 Update::Line(line) => ui.append(&line),
+                                Update::TranscriptPreview(text) => {
+                                    let text = wide(text.as_deref().unwrap_or_default());
+                                    let _ = SetWindowTextW(ui.transcript, PCWSTR(text.as_ptr()));
+                                }
                                 Update::Consent(text, reply) => {
                                     let text = wide(&text);
                                     let yes = current
@@ -487,8 +590,10 @@ fn run() -> windows::core::Result<()> {
                                     let _ = reply.send(yes);
                                 }
                                 Update::Done(result) => {
+                                    let _ = SetWindowTextW(ui.transcript, w!(""));
                                     current = None;
                                     ui.set_busy(false, false);
+                                    ui.update_ready_action();
                                     if let Err(e) = result {
                                         ui.append(&e);
                                     }
@@ -511,7 +616,6 @@ fn run() -> windows::core::Result<()> {
         if hotkey.is_ok() {
             let _ = UnregisterHotKey(Some(ui.window), 1);
         }
-        let _ = DestroyWindow(ui.window);
     }
     if let Some(active) = current {
         active.cancelled.store(true, Ordering::Release);
@@ -520,6 +624,8 @@ fn run() -> windows::core::Result<()> {
     drop(messages);
     drop(requests);
     let _ = worker.join();
+    // SAFETY: destroyed on the thread that created it, after the last wakeup.
+    let _ = unsafe { DestroyWindow(ui.window) };
     Ok(())
 }
 

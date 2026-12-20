@@ -182,7 +182,11 @@ fn live_voice_acts_after_speech_without_submitting_text() {
             })
         },
         || None,
-        |line| println!("{line}"),
+        |update| {
+            if let freefall_client_core::live::LiveOutput::Line(line) = update {
+                println!("{line}");
+            }
+        },
     )
     .unwrap();
     let delay = first_action

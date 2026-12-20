@@ -144,6 +144,7 @@ pub struct Client<T: Transport> {
     /// Results not sent yet.
     finished: Vec<CommandResult>,
     stopped: bool,
+    screen_update_pending: bool,
     /// The OS user-input monitor (low-level hooks on Windows), polled between
     /// brain messages and before every command, so takeover and Esc twice
     /// fire while a batch runs.
@@ -179,6 +180,7 @@ impl<T: Transport> Client<T> {
             wake: None,
             finished: Vec::new(),
             stopped: false,
+            screen_update_pending: false,
             monitor: None,
             log: Vec::new(),
             said: Vec::new(),
@@ -198,6 +200,11 @@ impl<T: Transport> Client<T> {
 
     pub fn stop_reason(&self) -> Option<&str> {
         self.arbiter.kill.reason()
+    }
+
+    /// Consume the refresh hint when an input actually reached the OS.
+    pub(crate) fn take_screen_update(&mut self) -> bool {
+        std::mem::take(&mut self.screen_update_pending)
     }
 
     fn send(&mut self, kind: &str, data: &impl Serialize) -> Result<(), String> {
@@ -320,7 +327,11 @@ impl<T: Transport> Client<T> {
         self.b.capture.refresh();
         let display = self.cfg.scope.display();
         let bounds = self.b.capture.display_bounds(display).ok_or("unknown display")?;
-        let windows = self.b.capture.windows();
+        let windows = if self.binding().is_some() {
+            self.b.capture.windows()
+        } else {
+            Vec::new()
+        };
         let plan = match privacy::plan_capture(&self.cfg.scope, bounds, &windows) {
             Ok(p) => p,
             Err(why) => {
@@ -374,7 +385,10 @@ impl<T: Transport> Client<T> {
     fn send_table(&mut self, target: TargetBinding, seq: u32, region: [f64; 4], size: [u32; 2]) -> Result<(), String> {
         let tree = self.b.ax.tree(target, region, size)?;
         let (elements, truncated) = privacy::element_table(&tree, target, size);
-        if self.last_table.as_ref() == Some(&(elements.clone(), size))
+        if self
+            .last_table
+            .as_ref()
+            .is_some_and(|(last, last_size)| *last_size == size && *last == elements)
             && let Some((table, _)) = self.tables.back()
         {
             let table = table.clone();
@@ -483,6 +497,7 @@ impl<T: Transport> Client<T> {
             BrainEvent::TaskUpdated(_)
             | BrainEvent::LiveState(_)
             | BrainEvent::LiveTranscript(_)
+            | BrainEvent::LiveInterrupted
             | BrainEvent::Other(_) => {}
         }
         Ok(())
@@ -525,6 +540,9 @@ impl<T: Transport> Client<T> {
     fn execute(&mut self, c: &WireCommand) -> CommandResult {
         let outcome = self.run(c);
         let at = self.now();
+        if let Ok(observed) = &outcome {
+            self.screen_update_pending |= !matches!(observed["via"].as_str(), None | Some("noop" | "dry-run"));
+        }
         match outcome {
             Ok(observed) => CommandResult {
                 cmd_id: c.cmd_id.clone(),

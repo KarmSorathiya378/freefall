@@ -33,7 +33,7 @@ class Done(Exception):
     pass
 
 
-def run_frames(monkeypatch, *, act_t, until, held=()):
+def run_frames(monkeypatch, *, act_t, until, held=(), image=screen):
     """Run LiveAgent._frames on a simulated clock. The client pushes a changed
     frame every 0.25 s (its 4 fps cap). Returns the send times and frames."""
     now = [0.0]
@@ -49,7 +49,7 @@ def run_frames(monkeypatch, *, act_t, until, held=()):
             raise Done
         now[0] = nxt
         i = len(frames) + 1
-        frames.append(Frame(screen(i), 64, 40, nxt, seq=i, meta={"held": i in held}))
+        frames.append(Frame(image(i), 64, 40, nxt, seq=i, meta={"held": i in held}))
         return frames[-1]
 
     session = Mock()
@@ -108,6 +108,16 @@ def test_a_held_frame_is_never_sent_even_in_the_burst(monkeypatch):
     assert sent  # frames flow again once the hold is over
     assert not any(f.meta["held"] for _, f in sent)
     assert all(t > 2.0 for t, _ in sent)
+
+
+def test_live_skips_decoding_identical_heartbeats(monkeypatch):
+    before, after = screen(1), screen(2)
+    decode = Mock(wraps=Image.open)
+    monkeypatch.setattr("freefall.live.agent.Image.open", decode)
+    sent, frames = run_frames(monkeypatch, act_t=0.0, until=3.0, image=lambda i: before if i < 5 else after)
+    assert len(frames) > 2
+    assert [f.jpeg for _, f in sent] == [before, after]
+    assert decode.call_count == 2
 
 
 def test_burst_rates_stay_within_each_api():
