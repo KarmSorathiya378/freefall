@@ -1,5 +1,6 @@
 [package]
 name = "freefall-windows"
+default-run = "freefall-windows"
 description = "Freefall client for Windows"
 version.workspace = true
 edition.workspace = true
@@ -10,6 +11,10 @@ publish.workspace = true
 [[bin]]
 name = "freefall-windows"
 path = "src/main.rs"
+
+[[bin]]
+name = "freefall-desktop"
+path = "src/bin/desktop.rs"
 
 # Win32 test target for the end-to-end test on windows-latest: a window with
 # a text field, a password field and a button. On other OSes it only says so.
@@ -52,6 +57,7 @@ features = [
     "Win32_System_WinRT_Direct3D11",
     "Win32_System_WinRT_Graphics_Capture",
     "Win32_UI_Accessibility",
+    "Win32_UI_Controls",
     "Win32_UI_HiDpi",
     "Win32_UI_Input_KeyboardAndMouse",
     "Win32_UI_WindowsAndMessaging",

@@ -110,8 +110,7 @@ impl Gate {
             };
             let question = format!(
                 "Freefall sends your screen, the text you type and the text of the app you use to {whom}, \
-                 while this run lasts.{changed} No screen is sent before you accept. \
-                 Press Enter to accept, or type n and Enter to stop: "
+                 while this run lasts.{changed} No screen is sent before you accept."
             );
             let answer = (self.ask)(&question);
             let yes = answer.as_deref().is_some_and(|a| {
@@ -180,7 +179,7 @@ fn ask_terminal(question: &str) -> Option<String> {
     if !stdin.is_terminal() {
         return None;
     }
-    eprint!("{question}");
+    eprint!("{question} Press Enter to accept, or type n and Enter to stop: ");
     let _ = std::io::stderr().flush();
     let mut line = String::new();
     match stdin.lock().read_line(&mut line) {

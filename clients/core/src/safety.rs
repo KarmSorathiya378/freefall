@@ -55,6 +55,8 @@ impl KillSwitch {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum UserEventKind {
+    /// Explicit stop from the client UI.
+    Stop,
     KeyDown { escape: bool },
     KeyUp,
     MouseDown,
@@ -97,6 +99,10 @@ impl InputArbiter {
         if e.tag == EVENT_TAG {
             return Decision::Ignore;
         }
+        if e.kind == UserEventKind::Stop {
+            self.kill.trigger("Stop pressed");
+            return Decision::KillAll;
+        }
         if let UserEventKind::KeyDown { escape: true } = e.kind {
             if self.kill.on_escape(e.t) {
                 return Decision::KillAll;
@@ -121,7 +127,7 @@ impl InputArbiter {
                     Decision::Ignore
                 }
             }
-            UserEventKind::KeyUp | UserEventKind::MouseUp => Decision::Ignore,
+            UserEventKind::Stop | UserEventKind::KeyUp | UserEventKind::MouseUp => Decision::Ignore,
         }
     }
 }

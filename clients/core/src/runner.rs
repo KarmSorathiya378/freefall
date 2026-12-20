@@ -259,6 +259,11 @@ pub fn run_with_output(
         recipients.extend(disclosure::brain_recipient(&a.brain));
         gate.check(&recipients, &mut output)?;
     }
+    c.poll_user()?;
+    if let Some(reason) = c.stop_reason() {
+        output(format!("stopped: {reason}"));
+        return Ok(());
+    }
     let sent = c.capture_once()?;
     for line in log_lines("capture", c.log.drain(..)) {
         output(line);
@@ -268,9 +273,14 @@ pub fn run_with_output(
         // no trace: the run exited 0 with nothing on screen (#793).
         output("first capture sent no frame".into());
     }
+    c.poll_user()?;
+    if let Some(reason) = c.stop_reason() {
+        output(format!("stopped: {reason}"));
+        return Ok(());
+    }
     c.send_text(text)?;
     let start = Instant::now();
-    let outcome = wait_for_task(&mut c, Duration::from_secs(a.seconds), || start.elapsed());
+    let outcome = wait_for_task(&mut c, Duration::from_secs(a.seconds), || start.elapsed(), &mut output);
     // Exit: let go of anything the agent still holds (the Drop does it too,
     // for error paths; this one reports what was released).
     let released = c.release_input();
@@ -282,11 +292,8 @@ pub fn run_with_output(
             r.error.as_deref().unwrap_or_default()
         ));
     }
-    for s in &c.said {
-        output(format!("say: {s}"));
-    }
-    if c.stopped() {
-        output("stopped: Esc pressed twice".into());
+    if let Some(reason) = c.stop_reason() {
+        output(format!("stopped: {reason}"));
     }
     if !released.is_empty() {
         output(format!("released: {}", released.join(", ")));
@@ -330,6 +337,7 @@ fn wait_for_task<T: Transport>(
     c: &mut Client<T>,
     budget: Duration,
     mut elapsed: impl FnMut() -> Duration,
+    mut output: impl FnMut(String),
 ) -> Result<(), String> {
     let mut last_frame = Duration::ZERO;
     loop {
@@ -346,6 +354,7 @@ fn wait_for_task<T: Transport>(
             return Ok(()); // Esc twice while a batch ran
         }
         match event {
+            Some(BrainEvent::Say(reply)) => output(format!("say: {}", reply.text)),
             Some(BrainEvent::TaskUpdated(t)) => match t.state.as_str() {
                 "done" => return Ok(()),
                 "stopped" => return Err("task stopped".into()),
@@ -703,7 +712,7 @@ mod tests {
             // loop waits out the whole budget and says "timed out".
             let budget = Duration::from_secs(30);
             let mut clock = [0, 0, 0, 0].into_iter().map(Duration::from_secs);
-            let outcome = wait_for_task(&mut c, budget, || clock.next().unwrap_or(budget));
+            let outcome = wait_for_task(&mut c, budget, || clock.next().unwrap_or(budget), |_| {});
             assert_eq!(outcome, Err(message.to_string()), "{client} {code}");
         }
     }
@@ -739,7 +748,7 @@ mod tests {
             // The first read reaches the one-second refresh boundary.
             let budget = Duration::from_secs(seconds);
             let mut clock = [0, 1, 1, 1].into_iter().map(Duration::from_secs);
-            let outcome = wait_for_task(&mut c, budget, || clock.next().unwrap_or(budget));
+            let outcome = wait_for_task(&mut c, budget, || clock.next().unwrap_or(budget), |_| {});
             assert_eq!(outcome, expected);
             assert_eq!(*h.grabs.borrow(), frames);
             assert_eq!(h.ax_reads.borrow().len(), frames as usize);
@@ -748,6 +757,26 @@ mod tests {
         check(&["stopped"], 2, Err("task stopped".into()), 1);
         check(&["active"], 1, Err(TASK_TIMEOUT.into()), 1);
         check(&["active", "done"], 2, Ok(()), 2);
+    }
+
+    #[test]
+    fn output_reports_a_reply_before_the_task_finishes() {
+        use crate::protocol::{encode, ev};
+        use crate::transport::mem_pair;
+        use serde_json::json;
+
+        let (transport, mut brain) = mem_pair();
+        let (backends, _) = fakes::backends(None);
+        let mut client = Client::new(ClientConfig::new("test"), transport, backends);
+        let reply = json!({"text": "first reply"});
+        brain.send_text(encode(ev::SAY, Some("s_1"), 0.0, 1, &reply)).unwrap();
+        let start = Instant::now();
+        let outcome = wait_for_task(&mut client, Duration::from_secs(1), || start.elapsed(), |line| {
+            assert_eq!(line, "say: first reply");
+            let done = json!({"task_id": 1, "state": "done", "title": "test"});
+            brain.send_text(encode(ev::TASK_UPDATED, Some("s_1"), 0.0, 2, &done)).unwrap();
+        });
+        assert_eq!(outcome, Ok(()));
     }
 
     #[test]

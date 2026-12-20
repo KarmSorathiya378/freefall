@@ -31,6 +31,9 @@ pub mod winlist;
 #[cfg(windows)]
 pub mod win;
 
+#[cfg(windows)]
+pub mod desktop;
+
 use freefall_client_core::consent::Gate;
 use freefall_client_core::fakes;
 use freefall_client_core::runner::{self, Args, FAKE_TARGET, RunHooks};
@@ -52,7 +55,7 @@ pub fn disclosure(a: &Args) -> String {
         "Freefall is sharing {what} with the brain at {} until this run ends. \
          Windows draws a yellow border around what is shared. Press Esc twice to stop everything. \
          Esc twice may not reach Freefall while a window running as administrator has focus; \
-         click another window first, or close this terminal to stop.",
+         click another window first, or close Freefall to stop.",
         a.brain
     )
 }
@@ -133,6 +136,19 @@ pub fn explain(error: String) -> String {
 #[cfg(windows)]
 fn real(a: &Args, owner_token: Option<String>, output: impl FnMut(String)) -> Result<(), String> {
     win::init()?;
+    run_with_consent(a, owner_token, Gate::terminal(a.yes), || false, output)
+}
+
+#[cfg(windows)]
+fn run_with_consent(
+    a: &Args,
+    owner_token: Option<String>,
+    consent: Gate,
+    cancelled: impl Fn() -> bool + 'static,
+    output: impl FnMut(String),
+) -> Result<(), String> {
+    use freefall_client_core::safety::{UserEvent, UserEventKind};
+
     let target = a.private.as_deref().map(win::find_target).transpose()?;
     let backends = win::backends(target, a.mode == freefall_client_core::protocol::Mode::Background)?;
     let monitor = win::monitor::Monitor::start()?;
@@ -140,9 +156,18 @@ fn real(a: &Args, owner_token: Option<String>, output: impl FnMut(String)) -> Re
         // Unused without --private (full screen binds nothing).
         target: target.unwrap_or(FAKE_TARGET),
         // The session owns the monitor; the hooks come off when it ends.
-        user_events: Box::new(move || monitor.drain()),
-        // What is shared, printed once the user said yes.
-        consent: Some(Gate::terminal(a.yes).sharing(disclosure(a))),
+        user_events: Box::new(move || {
+            if cancelled() {
+                vec![UserEvent {
+                    kind: UserEventKind::Stop,
+                    tag: 0,
+                    t: 0.0,
+                }]
+            } else {
+                monitor.drain()
+            }
+        }),
+        consent: Some(consent.sharing(disclosure(a))),
         owner_token,
     };
     runner::run_with_output(CLIENT_NAME, a, backends, hooks, output)

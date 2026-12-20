@@ -191,6 +191,10 @@ impl<T: Transport> Client<T> {
         self.stopped
     }
 
+    pub fn stop_reason(&self) -> Option<&str> {
+        self.arbiter.kill.reason()
+    }
+
     fn send(&mut self, kind: &str, data: &impl Serialize) -> Result<(), String> {
         self.ids += 1;
         let text = encode(kind, self.session.as_deref(), self.now(), self.ids, data);
@@ -249,40 +253,38 @@ impl<T: Transport> Client<T> {
         }
         self.send(ev::SESSION_CREATE, &create)?;
         let deadline = Instant::now() + timeout;
-        let Some(expected) = expected else {
-            while Instant::now() < deadline {
-                let event = self.pump(deadline - Instant::now()).map_err(another_freefall)?;
-                if let Some(BrainEvent::SessionCreated(c)) = event {
-                    return Ok(c);
-                }
+        let handshake_error = |error: String| {
+            if expected.is_some() {
+                format!("{NOT_OURS} ({error})")
+            } else {
+                error
             }
-            return Err("no session.created from the brain".into());
         };
-        // Until the brain proves the token, nothing it sends is acted on:
-        // only session.created is read and every other event is dropped (no
-        // command runs, no element table or confirmation reply goes out), as
-        // in the Mac app. A brain started with a token closes a session that
-        // does not prove it; one that does not answer is no more ours.
-        while Instant::now() < deadline {
-            let text = match self.t.recv(deadline - Instant::now()) {
+        // Until session.created (and the owner's proof, when required),
+        // ignore every other event. Commands and queries must not run
+        // during negotiation, before the runner has asked for consent.
+        while let Some(remaining) = deadline.checked_duration_since(Instant::now()) {
+            let text = match self.t.recv(remaining) {
                 Ok(None) | Ok(Some(Incoming::Binary(_))) => continue,
                 Ok(Some(Incoming::Text(t))) => t,
                 Ok(Some(Incoming::Closed)) => {
                     let why = closed(self.t.close_reason());
-                    return Err(another_freefall(format!("{NOT_OURS} ({why})")));
+                    return Err(another_freefall(handshake_error(why)));
                 }
-                Err(e) => return Err(format!("{NOT_OURS} ({e})")),
+                Err(e) => return Err(another_freefall(handshake_error(e))),
             };
             let Ok(BrainEvent::SessionCreated(c)) = BrainEvent::parse(&text) else {
                 continue;
             };
-            if !c.owner_proof.as_deref().is_some_and(|p| owner::matches(p, &expected)) {
+            if let Some(expected) = &expected
+                && !c.owner_proof.as_deref().is_some_and(|p| owner::matches(p, expected))
+            {
                 return Err(NOT_OURS.into());
             }
             self.handle(&BrainEvent::SessionCreated(c.clone()))?;
             return Ok(c);
         }
-        Err(format!("{NOT_OURS} (no session.created from the brain)"))
+        Err(handshake_error("no session.created from the brain".into()))
     }
 
     pub fn send_text(&mut self, text: &str) -> Result<(), String> {
