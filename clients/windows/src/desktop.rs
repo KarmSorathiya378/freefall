@@ -10,19 +10,22 @@ use freefall_client_core::runner::{Args, parse_args};
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
 use windows::Win32::Graphics::Gdi::{COLOR_WINDOW, DEFAULT_GUI_FONT, GetStockObject, HBRUSH};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
-use windows::Win32::UI::HiDpi::{DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, GetDpiForWindow, SetProcessDpiAwarenessContext};
 use windows::Win32::UI::Controls::{EM_LIMITTEXT, EM_SCROLLCARET, EM_SETSEL};
+use windows::Win32::UI::HiDpi::{
+    DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, GetDpiForWindow, SetProcessDpiAwarenessContext,
+};
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     EnableWindow, MOD_ALT, MOD_CONTROL, MOD_NOREPEAT, RegisterHotKey, SetFocus, UnregisterHotKey, VK_RETURN, VK_SPACE,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    BS_PUSHBUTTON, CW_USEDEFAULT, CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, ES_AUTOHSCROLL, ES_AUTOVSCROLL, ES_MULTILINE, ES_READONLY, GetMessageW, GetWindowTextLengthW,
-    GetWindowTextW, HMENU, IDC_ARROW, IDYES, IsDialogMessageW, LoadCursorW, MB_DEFBUTTON2, MB_ICONERROR, MB_ICONQUESTION,
-    MB_OK, MB_YESNO, MSG, MessageBoxW, PostMessageW, PostQuitMessage, RegisterClassW, SW_RESTORE, SW_SHOW, SendMessageW,
-    SetForegroundWindow, SetTimer, SetWindowDisplayAffinity, SetWindowPos, SetWindowTextW, ShowWindow, TranslateMessage,
-    WDA_EXCLUDEFROMCAPTURE, WINDOW_EX_STYLE, WINDOW_STYLE, WM_APP, WM_CLOSE, WM_COMMAND, WM_DESTROY, WM_HOTKEY, WM_KEYDOWN,
-    WM_SETFONT, WM_TIMER, WNDCLASSW, WS_BORDER, WS_CAPTION, WS_CHILD, WS_GROUP, WS_MINIMIZEBOX, WS_SYSMENU, WS_TABSTOP,
-    WS_VISIBLE, WS_VSCROLL,
+    BS_PUSHBUTTON, CW_USEDEFAULT, CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, ES_AUTOHSCROLL,
+    ES_AUTOVSCROLL, ES_MULTILINE, ES_READONLY, GetMessageW, GetWindowTextLengthW, GetWindowTextW, HMENU, IDC_ARROW,
+    IDYES, IsDialogMessageW, LoadCursorW, MB_DEFBUTTON2, MB_ICONERROR, MB_ICONQUESTION, MB_OK, MB_YESNO, MSG,
+    MessageBoxW, PostMessageW, PostQuitMessage, RegisterClassW, SW_RESTORE, SW_SHOW, SendMessageW, SetForegroundWindow,
+    SetTimer, SetWindowDisplayAffinity, SetWindowPos, SetWindowTextW, ShowWindow, TranslateMessage,
+    WDA_EXCLUDEFROMCAPTURE, WINDOW_EX_STYLE, WINDOW_STYLE, WM_APP, WM_CLOSE, WM_COMMAND, WM_DESTROY, WM_HOTKEY,
+    WM_KEYDOWN, WM_SETFONT, WM_TIMER, WNDCLASSW, WS_BORDER, WS_CAPTION, WS_CHILD, WS_GROUP, WS_MINIMIZEBOX, WS_SYSMENU,
+    WS_TABSTOP, WS_VISIBLE, WS_VSCROLL,
 };
 use windows::core::{PCWSTR, w};
 
@@ -51,7 +54,12 @@ fn worker(requests: Receiver<Request>, updates: Sender<Update>) -> Result<(), St
     let exe = std::env::current_exe().map_err(|e| format!("cannot locate Freefall: {e}"))?;
     let mut ready = brain::ensure(DEFAULT_BRAIN_URL, &exe, brain::START_WAIT).ok();
     while let Ok(Request { mut args, cancelled }) = requests.recv() {
-        if ready.as_mut().and_then(|b| b.started.as_mut()).and_then(|b| b.exited()).is_some() {
+        if ready
+            .as_mut()
+            .and_then(|b| b.started.as_mut())
+            .and_then(|b| b.exited())
+            .is_some()
+        {
             ready = None;
         }
         let run = (|| -> Result<(), String> {
@@ -135,22 +143,47 @@ impl Controls {
             RegisterClassW(&wc);
             let style = WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX;
             let window = CreateWindowExW(
-                WINDOW_EX_STYLE(0), class, w!("Freefall"), style,
-                CW_USEDEFAULT, CW_USEDEFAULT, 1, 1, None, None, Some(instance.into()), None,
+                WINDOW_EX_STYLE(0),
+                class,
+                w!("Freefall"),
+                style,
+                CW_USEDEFAULT,
+                CW_USEDEFAULT,
+                1,
+                1,
+                None,
+                None,
+                Some(instance.into()),
+                None,
             )?;
             let dpi = GetDpiForWindow(window).max(96) as i32;
             let px = |n: i32| n * dpi / 96;
             SetWindowPos(
-                window, None, 0, 0, px(560), px(435),
+                window,
+                None,
+                0,
+                0,
+                px(560),
+                px(435),
                 windows::Win32::UI::WindowsAndMessaging::SWP_NOMOVE
                     | windows::Win32::UI::WindowsAndMessaging::SWP_NOZORDER,
             )?;
             let font = GetStockObject(DEFAULT_GUI_FONT);
-            let child = |class: PCWSTR, label: PCWSTR, style: WINDOW_STYLE, id: usize, [x, y, width, height]| {
+            let child = |class: PCWSTR, label: PCWSTR, style: WINDOW_STYLE, id: usize, rect: [i32; 4]| {
+                let [x, y, width, height] = rect;
                 let hwnd = CreateWindowExW(
-                    WINDOW_EX_STYLE(0), class, label, style | WS_CHILD | WS_VISIBLE,
-                    px(x), px(y), px(width), px(height),
-                    Some(window), Some(HMENU(id as *mut _)), Some(instance.into()), None,
+                    WINDOW_EX_STYLE(0),
+                    class,
+                    label,
+                    style | WS_CHILD | WS_VISIBLE,
+                    px(x),
+                    px(y),
+                    px(width),
+                    px(height),
+                    Some(window),
+                    Some(HMENU(id as *mut _)),
+                    Some(instance.into()),
+                    None,
                 )?;
                 SendMessageW(hwnd, WM_SETFONT, Some(WPARAM(font.0 as usize)), Some(LPARAM(1)));
                 Ok::<HWND, windows::core::Error>(hwnd)
@@ -158,10 +191,22 @@ impl Controls {
             let label = WINDOW_STYLE(0);
             let input = WS_BORDER | WS_TABSTOP | WINDOW_STYLE(ES_AUTOHSCROLL as u32);
             let button = WS_TABSTOP | WINDOW_STYLE(BS_PUSHBUTTON as u32);
-            child(w!("STATIC"), w!("Task (type or press Win+H to dictate)"), WS_GROUP, 0, [18, 16, 490, 20])?;
+            child(
+                w!("STATIC"),
+                w!("Task (type or press Win+H to dictate)"),
+                WS_GROUP,
+                0,
+                [18, 16, 490, 20],
+            )?;
             let prompt = child(w!("EDIT"), w!(""), input, 0, [18, 38, 510, 27])?;
             SendMessageW(prompt, EM_LIMITTEXT, Some(WPARAM(4096)), None);
-            child(w!("STATIC"), w!("Target app executable (required to act, e.g. notepad)"), label, 0, [18, 79, 510, 20])?;
+            child(
+                w!("STATIC"),
+                w!("Target app executable (required to act, e.g. notepad)"),
+                label,
+                0,
+                [18, 79, 510, 20],
+            )?;
             let target = child(w!("EDIT"), w!(""), input, 0, [18, 101, 510, 26])?;
             SendMessageW(target, EM_LIMITTEXT, Some(WPARAM(260)), None);
             let run = child(w!("BUTTON"), w!("Preview"), button, RUN, [18, 143, 112, 32])?;
@@ -169,16 +214,29 @@ impl Controls {
             let stop = child(w!("BUTTON"), w!("Stop"), button, STOP, [262, 143, 94, 32])?;
             child(w!("STATIC"), w!("Activity"), label, 0, [18, 191, 510, 20])?;
             let output = child(
-                w!("EDIT"), w!("Ready"), WS_BORDER | WS_VSCROLL | WS_TABSTOP
+                w!("EDIT"),
+                w!("Ready"),
+                WS_BORDER
+                    | WS_VSCROLL
+                    | WS_TABSTOP
                     | WINDOW_STYLE((ES_READONLY | ES_MULTILINE | ES_AUTOVSCROLL) as u32),
-                0, [18, 214, 510, 155],
+                0,
+                [18, 214, 510, 155],
             )?;
             // The system yellow border remains visible around the shared screen.
             let _ = SetWindowDisplayAffinity(window, WDA_EXCLUDEFROMCAPTURE);
             EnableWindow(stop, false);
             let _ = ShowWindow(window, SW_SHOW);
             let _ = SetFocus(Some(prompt));
-            Ok(Self { window, prompt, target, run, act, stop, output })
+            Ok(Self {
+                window,
+                prompt,
+                target,
+                run,
+                act,
+                stop,
+                output,
+            })
         }
     }
 
@@ -276,12 +334,17 @@ fn run() -> windows::core::Result<()> {
     // SAFETY: UI operations stay on the owning thread. The worker sends
     // values through channels and never calls into a window procedure.
     unsafe {
-        let hotkey = RegisterHotKey(Some(ui.window), 1, MOD_CONTROL | MOD_ALT | MOD_NOREPEAT, VK_SPACE.0.into());
+        let hotkey = RegisterHotKey(
+            Some(ui.window),
+            1,
+            MOD_CONTROL | MOD_ALT | MOD_NOREPEAT,
+            VK_SPACE.0.into(),
+        );
         if hotkey.is_ok() {
             ui.append("Ctrl+Alt+Space opens Freefall. Press Esc twice or select Stop to cancel a task.");
         }
         if SetTimer(Some(ui.window), TIMER, 20, None) == 0 {
-            return Err(windows::core::Error::from_win32());
+            return Err(windows::core::Error::from_thread());
         }
         let mut msg = MSG::default();
         while GetMessageW(&mut msg, None, 0, 0).0 > 0 {
@@ -312,7 +375,13 @@ fn run() -> windows::core::Result<()> {
                         match ui.request(action) {
                             Ok(args) => {
                                 let cancelled = Arc::new(AtomicBool::new(false));
-                                if requests.send(Request { args, cancelled: cancelled.clone() }).is_ok() {
+                                if requests
+                                    .send(Request {
+                                        args,
+                                        cancelled: cancelled.clone(),
+                                    })
+                                    .is_ok()
+                                {
                                     current = Some(cancelled);
                                     ui.set_busy(true);
                                     ui.append("Working…");
@@ -332,7 +401,9 @@ fn run() -> windows::core::Result<()> {
                                     let text = wide(&text);
                                     let yes = current.as_ref().is_some_and(|flag| !flag.load(Ordering::Acquire))
                                         && MessageBoxW(
-                                            Some(ui.window), PCWSTR(text.as_ptr()), w!("Allow screen sharing?"),
+                                            Some(ui.window),
+                                            PCWSTR(text.as_ptr()),
+                                            w!("Allow screen sharing?"),
                                             MB_YESNO | MB_ICONQUESTION | MB_DEFBUTTON2,
                                         ) == IDYES;
                                     let _ = reply.send(yes);

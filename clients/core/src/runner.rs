@@ -771,11 +771,18 @@ mod tests {
         let reply = json!({"text": "first reply"});
         brain.send_text(encode(ev::SAY, Some("s_1"), 0.0, 1, &reply)).unwrap();
         let start = Instant::now();
-        let outcome = wait_for_task(&mut client, Duration::from_secs(1), || start.elapsed(), |line| {
-            assert_eq!(line, "say: first reply");
-            let done = json!({"task_id": 1, "state": "done", "title": "test"});
-            brain.send_text(encode(ev::TASK_UPDATED, Some("s_1"), 0.0, 2, &done)).unwrap();
-        });
+        let outcome = wait_for_task(
+            &mut client,
+            Duration::from_secs(1),
+            || start.elapsed(),
+            |line| {
+                assert_eq!(line, "say: first reply");
+                let done = json!({"task_id": 1, "state": "done", "title": "test"});
+                brain
+                    .send_text(encode(ev::TASK_UPDATED, Some("s_1"), 0.0, 2, &done))
+                    .unwrap();
+            },
+        );
         assert_eq!(outcome, Ok(()));
     }
 

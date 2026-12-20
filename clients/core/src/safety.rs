@@ -57,7 +57,9 @@ impl KillSwitch {
 pub enum UserEventKind {
     /// Explicit stop from the client UI.
     Stop,
-    KeyDown { escape: bool },
+    KeyDown {
+        escape: bool,
+    },
     KeyUp,
     MouseDown,
     MouseUp,
